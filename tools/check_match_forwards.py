@@ -9,7 +9,8 @@
     net-slice flush keeps running under the dead match id until the map changes.
     It stops the task, flushes only if a live half was being sliced (otherwise
     ktp_half_end already closed that half), writes the boundary line, and clears
-    the match id and half.
+    the match id and half -- for every reason, never a list, because the handler
+    adds reasons (abandoned_ot) without changing the signature.
   * ktp_match_start re-queries hud_takesshots for every settled player, so the
     competitive-only check does not wait for the standard rotation after go-live.
   * gs_enforcing_cvar stays gone. It was set one frame after the response it was
@@ -79,6 +80,8 @@ def problems(src: str, inc: str) -> list[str]:
         outside = ab.replace(guard.group(0), "") if guard else ab
         if "ktp_net_flush" in outside:
             out.append("ktp_match_aborted flushes outside the live-half guard")
+        if re.search(r"reason", ab[ab.index("{"):]):
+            out.append("ktp_match_aborted branches on reason; it must close for every reason")
         if 'fn_netsnap_boundary("aborted")' not in ab:
             out.append("ktp_match_aborted writes no boundary line")
         for clear in ("gs_netMatchId[0] = 0", "gi_netHalf = 0"):
@@ -118,6 +121,9 @@ MUTATIONS = [
     ("aborted keeps the match id",
      lambda s, i: (re.sub(r"(public ktp_match_aborted\(.*?)\n\s*gs_netMatchId\[0\] = 0", r"\1", s,
                           count=1, flags=re.S), i)),
+    ("aborted filters on reason",
+     lambda s, i: (s.replace("	if (task_exists(TASK_NETFLUSH_MINUTE)) {",
+                             "	if (equal(reason, \"forcereset\") && task_exists(TASK_NETFLUSH_MINUTE)) {"), i)),
     ("go-live re-query removed", lambda s, i: (s.replace("\tfn_requery_takesshots()\n", ""), i)),
     ("re-query skips liveness accounting",
      lambda s, i: (re.sub(r"(stock fn_requery_takesshots\(\).*?)\n\s*fn_note_query_sent\(id\)", r"\1", s,

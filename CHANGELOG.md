@@ -12,7 +12,9 @@ the rest of the map, and every later `NETOBS_SNAPSHOT` carried the dead match id
 next `ktp_match_start`: non-match play filed as a match half. The new handler stops the task,
 sends one final flush only if a live half was being sliced (when it was not, `ktp_half_end`
 already closed that half, and flushing again would file the play since then under it), writes
-a `why=aborted` snapshot line and clears the match id and half.
+a `why=aborted` snapshot line and clears the match id and half. It does this for every
+`reason`, so `abandoned_ot` (added by KTPMatchHandler for an abandoned overtime) is covered
+without a change here.
 
 **The match-handler forwards come from `ktp_matchhandler.inc`.** They were declared by hand
 with untagged parameters, so a reordered or added parameter in KTPMatchHandler would have
