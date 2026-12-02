@@ -38,6 +38,7 @@ This will:
 ## Project Structure
 - `ktp_cvar.sma` - Main plugin source
 - `compile.sh` - WSL compile script
+- `include/ktp_matchhandler.inc` - vendored KTPMatchHandler forward declarations (CI builds with it; `compile.sh` prefers a sibling KTPMatchHandler checkout and warns on drift). Refresh it when the forwards change
 - `compiled/` - Compiled .amxx output
 
 ⛔ **This repo carries NO map assets, and an audit figure says otherwise.** The 2026-09-11

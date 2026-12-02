@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Source invariants for the KTPMatchHandler forwards this plugin consumes (v7.47).
+
+  * The forwards come from ktp_matchhandler.inc, and every public handler here
+    matches its `forward` line exactly. A hand-declared handler compiles against
+    any signature, so a reordered or added parameter would be read silently wrong.
+  * ktp_match_aborted exists. KTPMatchHandler fires it, not ktp_match_end, on
+    .forcereset, a 2nd-half .cancel and an abandoned pending half; without it the
+    net-slice flush keeps running under the dead match id until the map changes.
+    It stops the task, flushes only if a live half was being sliced (otherwise
+    ktp_half_end already closed that half), writes the boundary line, and clears
+    the match id and half.
+  * ktp_match_start re-queries hud_takesshots for every settled player, so the
+    competitive-only check does not wait for the standard rotation after go-live.
+  * gs_enforcing_cvar stays gone. It was set one frame after the response it was
+    meant to skip, so it only ever swallowed another plugin's query response.
+
+Each rule carries a mutation that must fail it.
+
+    python3 tools/check_match_forwards.py [--sma ktp_cvar.sma] [--inc include/ktp_matchhandler.inc]
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from check_interp_pairing import body_of, strip_comments  # noqa: E402
+
+FORWARDS = ("ktp_match_start", "ktp_half_end", "ktp_match_end", "ktp_match_aborted")
+
+
+def norm(sig: str) -> str:
+    return re.sub(r"\s+", " ", sig).strip()
+
+
+def forward_sigs(inc: str) -> dict[str, str]:
+    out = {}
+    for m in re.finditer(r"^forward\s+(\w+)\s*\(([^)]*)\)\s*;", inc, re.M):
+        out[m.group(1)] = norm(m.group(2))
+    return out
+
+
+def public_sig(src: str, name: str) -> str | None:
+    m = re.search(r"^public\s+" + re.escape(name) + r"\s*\(([^)]*)\)", src, re.M)
+    return norm(m.group(1)) if m else None
+
+
+def problems(src: str, inc: str) -> list[str]:
+    out = []
+    code = strip_comments(src)
+    if not re.search(r"^#include\s*<ktp_matchhandler>", code, re.M):
+        out.append("ktp_matchhandler.inc is not included")
+
+    fwd = forward_sigs(inc)
+    for name in FORWARDS:
+        if name not in fwd:
+            out.append(f"include declares no forward {name}")
+            continue
+        mine = public_sig(code, name)
+        if mine is None:
+            out.append(f"no public {name} handler")
+        elif mine != fwd[name]:
+            out.append(f"{name}({mine}) differs from the include's ({fwd[name]})")
+
+    ab = body_of(src, "ktp_match_aborted")
+    if ab:
+        guard = re.search(r"if\s*\(\s*task_exists\(TASK_NETFLUSH_MINUTE\)\s*\)\s*\{(.*?)\}", ab, re.S)
+        if not guard:
+            out.append("ktp_match_aborted does not gate its flush on the live-half task")
+        else:
+            inner = guard.group(1)
+            if "remove_task(TASK_NETFLUSH_MINUTE)" not in inner:
+                out.append("ktp_match_aborted does not stop the flush task")
+            if not re.search(r'server_cmd\("ktp_net_flush %s %d",\s*matchId,\s*gi_netHalf\)', inner):
+                out.append("ktp_match_aborted sends no final flush for the live half")
+        outside = ab.replace(guard.group(0), "") if guard else ab
+        if "ktp_net_flush" in outside:
+            out.append("ktp_match_aborted flushes outside the live-half guard")
+        if 'fn_netsnap_boundary("aborted")' not in ab:
+            out.append("ktp_match_aborted writes no boundary line")
+        for clear in ("gs_netMatchId[0] = 0", "gi_netHalf = 0"):
+            if clear not in ab:
+                out.append(f"ktp_match_aborted does not clear ({clear})")
+
+    start = body_of(src, "ktp_match_start")
+    if "fn_requery_takesshots()" not in start:
+        out.append("ktp_match_start does not re-query hud_takesshots")
+    rq = body_of(src, "fn_requery_takesshots")
+    if not re.search(r'query_client_cvar\(id,\s*gs_cvars\[HUD_TAKESSHOTS_INDEX\],\s*"fn_querycvar"\)', rq):
+        out.append("fn_requery_takesshots does not query hud_takesshots through fn_querycvar")
+    for need in ("fn_note_query_sent(id)", "fn_note_tier_query(id, tier)", "!gb_FirstCheckComplete[id]"):
+        if need not in rq:
+            out.append(f"fn_requery_takesshots lacks {need}")
+
+    if "gs_enforcing_cvar" in code:
+        out.append("gs_enforcing_cvar is back")
+    return out
+
+
+MUTATIONS = [
+    ("include dropped", lambda s, i: (s.replace("#include <ktp_matchhandler>", ""), i)),
+    ("handler tag drifts",
+     lambda s, i: (s.replace("public ktp_match_end(const matchId[], const map[], MatchType:matchType,",
+                             "public ktp_match_end(const matchId[], const map[], matchType,"), i)),
+    ("forward gains a parameter",
+     lambda s, i: (s, i.replace("forward ktp_half_end(const matchId[], const map[], MatchType:matchType, half,",
+                                "forward ktp_half_end(const matchId[], const map[], MatchType:matchType, half, extra,"))),
+    ("aborted handler removed",
+     lambda s, i: (s.replace("public ktp_match_aborted(", "stock ktp_match_aborted_gone("), i)),
+    ("aborted leaves the task running",
+     lambda s, i: (re.sub(r"(public ktp_match_aborted\(.*?)\n\s*remove_task\(TASK_NETFLUSH_MINUTE\)", r"\1", s,
+                          count=1, flags=re.S), i)),
+    ("aborted flushes unconditionally",
+     lambda s, i: (s.replace("if (task_exists(TASK_NETFLUSH_MINUTE)) {", "if (true) {"), i)),
+    ("aborted keeps the match id",
+     lambda s, i: (re.sub(r"(public ktp_match_aborted\(.*?)\n\s*gs_netMatchId\[0\] = 0", r"\1", s,
+                          count=1, flags=re.S), i)),
+    ("go-live re-query removed", lambda s, i: (s.replace("\tfn_requery_takesshots()\n", ""), i)),
+    ("re-query skips liveness accounting",
+     lambda s, i: (re.sub(r"(stock fn_requery_takesshots\(\).*?)\n\s*fn_note_query_sent\(id\)", r"\1", s,
+                          count=1, flags=re.S), i)),
+    ("dead guard restored",
+     lambda s, i: (s.replace("new bool:gb_queryJustHandled", "new gs_enforcing_cvar[33][32]\nnew bool:gb_queryJustHandled"), i)),
+]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sma", default="ktp_cvar.sma")
+    ap.add_argument("--inc", default=os.path.join("include", "ktp_matchhandler.inc"))
+    args = ap.parse_args()
+    src = open(args.sma, encoding="utf-8", errors="replace").read()
+    inc = open(args.inc, encoding="utf-8", errors="replace").read()
+
+    if not forward_sigs(inc) or not body_of(src, "ktp_match_end"):
+        print("FAIL: could not parse the include or find ktp_match_end -- the check is blind")
+        return 2
+
+    failed = problems(src, inc)
+    for p in failed:
+        print(f"FAIL: {p}")
+
+    for label, mutate in MUTATIONS:
+        ms, mi = mutate(src, inc)
+        if (ms, mi) == (src, inc):
+            print(f"FAIL: CONTROL {label}: mutation did not apply")
+            failed.append(label)
+        elif not problems(ms, mi):
+            print(f"FAIL: CONTROL {label}: mutation passed the check")
+            failed.append(label)
+
+    if failed:
+        return 1
+    print(f"OK -- match-forward invariants hold; {len(MUTATIONS)} mutation controls fail as expected.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

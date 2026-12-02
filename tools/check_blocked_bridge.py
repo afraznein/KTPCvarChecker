@@ -174,7 +174,7 @@ def _exempt_mutate(s: str, edit) -> str:
 def _exempt_after_block(s: str) -> str:
     """Move the exemption below the BLOCKED branch -- present, and inert."""
     blk = exempt_block(s)
-    anchor = "\t// Store enforced cvar name to prevent recursion"
+    anchor = "\t// Force correct value on client -- the table string, verbatim"
     if not blk or anchor not in s:
         return s
     return s.replace(blk, "", 1).replace(anchor, blk + "\n\n" + anchor, 1)

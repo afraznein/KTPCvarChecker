@@ -2,10 +2,14 @@
  *   Title:    KTP Cvar Settings (fcos)
  *   Author:   Nein_
  *
- *   Current Version:   7.46
- *   Release Date:      2026-11-04
+ *   Current Version:   7.47
+ *   Release Date:      2026-12-02
  *
  *   Changelog:
+ *   7.47 2026-12-02 - ktp_match_aborted closes the net-slice flush (it ran on under the dead match id
+ *                     after .forcereset / 2nd-half .cancel / abandon). Forwards come from
+ *                     ktp_matchhandler.inc. hud_takesshots re-queried for everyone at go-live.
+ *                     Dead own-correction echo guard removed.
  *   7.46 2026-11-04 - cl_upspeed added to the observe-only set: the DoD client registers it, 7.13
  *                     dropped it, and no value has been ruled since. Logged, never enforced.
  *   7.45 2026-10-24 - net slice flush every 10 s (was 60): one slice per server net: window and about
@@ -309,13 +313,15 @@
 #include <amxmisc>
 #include <ktp_discord>
 #include <ktp_version_reporter>
+// Forward signatures, so a KTPMatchHandler change fails this compile instead of misreading arguments.
+#include <ktp_matchhandler>
 
 // ============================================================================
 // PLUGIN INFORMATION
 // ============================================================================
 
 #define PLUGIN_NAME    "KTP Cvar Checker"
-#define PLUGIN_VERSION "7.46"
+#define PLUGIN_VERSION "7.47"
 #define PLUGIN_AUTHOR  "Nein_"
 new const gs_year     = 2026;
 
@@ -337,9 +343,6 @@ new const Float: FLOAT_PRECISION = 0.00005;
 #define TOTAL_CVARS 32
 #define MIN_MAX_CVAR_START 25
 #define ALT_VALUES_COUNT 7
-
-// Enforcement cvar name length
-#define ENFORCE_CVAR_LEN 32
 
 // Positions in gs_cvars[]; tools/check_cvar_tables.py fails CI if they drift.
 #define HUD_TAKESSHOTS_INDEX 9
@@ -385,7 +388,6 @@ new Trie:g_cvarIndexTrie
 new bool:gb_FirstCheckComplete[MAX_PLAYERS + 1]
 new bool:gb_StopChecking[MAX_PLAYERS + 1]
 new gi_cvarnumID[MAX_PLAYERS + 1]
-new gs_enforcing_cvar[MAX_PLAYERS + 1][ENFORCE_CVAR_LEN]
 
 // Periodic monitoring state
 new gi_priority_cvar_index[MAX_PLAYERS + 1]  // Current index in priority cvar rotation
@@ -892,12 +894,6 @@ public client_cvar_changed(id, const cvar[], const value[]) {
 	if (!gb_FirstCheckComplete[id])
 		return PLUGIN_CONTINUE
 
-	// Skip if we just enforced this specific cvar (prevents re-triggering on our own correction)
-	if (gs_enforcing_cvar[id][0] && equal(cvar, gs_enforcing_cvar[id])) {
-		gs_enforcing_cvar[id][0] = 0
-		return PLUGIN_CONTINUE
-	}
-
 	// fn_querycvar already validated this exact response — same engine message,
 	// dispatched to the query callback one call before this forward
 	if (handledByQuery)
@@ -969,7 +965,6 @@ public client_putinserver(id) {
 	remove_task(id + 1000)
 	remove_task(id + 2000)
 	remove_task(id + TASK_DEFER_ENFORCE)
-	gs_enforcing_cvar[id][0] = 0
 	g_deferPending[id] = 0
 	g_deferPendingHi[id] = 0
 	g_deferCeiling[id] = 0
@@ -1025,7 +1020,6 @@ public client_disconnected(id, bool:drop, message[], maxlen) {
 	g_deferCeiling[id] = 0
 	gb_FirstCheckComplete[id] = false
 	gb_initialCheckRunning[id] = false
-	gs_enforcing_cvar[id][0] = 0
 	gi_unansweredQueries[id] = 0
 	gb_silentAlerted[id] = false
 	gb_queryJustHandled[id] = false
@@ -1491,7 +1485,7 @@ stock fn_netsnap_boundary(const why[]) {
 }
 
 // KTPMatchHandler forwards. half: 1, 2, 101+ for OT rounds.
-public ktp_match_start(const matchId[], const map[], matchType, half) {
+public ktp_match_start(const matchId[], const map[], MatchType:matchType, half) {
 	copy(gs_netMatchId, charsmax(gs_netMatchId), matchId)
 	gi_netHalf = half
 	// Closes whatever the engine accumulated before live -- warmup, or the
@@ -1502,6 +1496,23 @@ public ktp_match_start(const matchId[], const map[], matchType, half) {
 	// A map change drops the task with the plugin, and the next half's start re-arms it.
 	remove_task(TASK_NETFLUSH_MINUTE)
 	set_task(NETFLUSH_MINUTE_SECS, "fn_netflush_minute", TASK_NETFLUSH_MINUTE, _, _, "b")
+	fn_requery_takesshots()
+}
+
+// KTPMatchHandler sets ktp_match_competitive just before this forward, and
+// hud_takesshots is exempt until then; the standard rotation could take most of
+// a full cycle to reach it again.
+stock fn_requery_takesshots() {
+	new tier = gb_isPriorityCvar[HUD_TAKESSHOTS_INDEX] ? TIER_PRIORITY : TIER_STANDARD
+	for (new id = 1; id <= MAX_PLAYERS; id++) {
+		if (!is_user_connected(id) || is_user_bot(id) || is_user_hltv(id))
+			continue
+		if (gb_StopChecking[id] || !gb_FirstCheckComplete[id])
+			continue
+		query_client_cvar(id, gs_cvars[HUD_TAKESSHOTS_INDEX], "fn_querycvar")
+		fn_note_query_sent(id)
+		fn_note_tier_query(id, tier)
+	}
 }
 
 public fn_netflush_minute() {
@@ -1512,16 +1523,29 @@ public fn_netflush_minute() {
 	server_cmd("ktp_net_flush %s %d", gs_netMatchId, gi_netHalf)
 }
 
-public ktp_half_end(const matchId[], const map[], matchType, half, team1Score, team2Score) {
+public ktp_half_end(const matchId[], const map[], MatchType:matchType, half, team1Score, team2Score) {
 	remove_task(TASK_NETFLUSH_MINUTE)
 	server_cmd("ktp_net_flush %s %d", matchId, half)
 	fn_netsnap_boundary("half_end")
 }
 
-public ktp_match_end(const matchId[], const map[], matchType, team1Score, team2Score) {
+public ktp_match_end(const matchId[], const map[], MatchType:matchType, team1Score, team2Score) {
 	remove_task(TASK_NETFLUSH_MINUTE)
 	server_cmd("ktp_net_flush %s %d", matchId, gi_netHalf)
 	fn_netsnap_boundary("match_end")
+	gs_netMatchId[0] = 0
+	gi_netHalf = 0
+}
+
+// .forcereset, a 2nd-half .cancel, or an abandoned pending half: no ktp_match_end follows.
+// Flush only if a live half was being sliced; otherwise half_end already closed it, and
+// a flush now would file the non-match play since then under that half.
+public ktp_match_aborted(const matchId[], const map[], MatchType:matchType, const reason[]) {
+	if (task_exists(TASK_NETFLUSH_MINUTE)) {
+		remove_task(TASK_NETFLUSH_MINUTE)
+		server_cmd("ktp_net_flush %s %d", matchId, gi_netHalf)
+	}
+	fn_netsnap_boundary("aborted")
 	gs_netMatchId[0] = 0
 	gi_netHalf = 0
 }
@@ -2011,9 +2035,6 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 		return PLUGIN_CONTINUE
 	}
 
-	// Store enforced cvar name to prevent recursion (only skips this specific cvar's response)
-	copy(gs_enforcing_cvar[id], ENFORCE_CVAR_LEN - 1, s_CVARNAME)
-
 	// Force correct value on client -- the table string, verbatim
 	client_cmd(id, "%s %s", s_CVARNAME, required)
 
@@ -2027,7 +2048,7 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 		client_print(0, print_chat, "[%s] %s had invalid %s (%.3f) - corrected to %s", PLUGIN_NAME, gs_logname, s_CVARNAME, valueFromPlayer, required)
 
 	// Buffer violation for grouped Discord notification
-	// Only if ktp_cvar_discord is enabled (disabled by default to reduce spam)
+	// Gated on ktp_cvar_discord (default 1) and the shared Discord config
 	if (get_pcvar_num(gp_cvar_discord) && ktp_discord_is_enabled()) {
 		buffer_discord_violation(id, s_CVARNAME, valueFromPlayer, required)
 	}
