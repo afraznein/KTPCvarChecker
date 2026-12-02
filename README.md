@@ -76,7 +76,8 @@ Performance: ~4.3 queries/sec per player (the engine processes ~1 cvar callback 
    plugin, and without the dictionary the startup banner prints raw `%L` keys
 4. Add to `plugins.ini`
 5. Configure `discord.ini` for Discord alerts (optional, shared with other KTP plugins)
-6. Restart server or change map
+6. Restart the server. On the KTP stack a map change does not load a new plugin; extension mode
+   only picks it up at a full restart
 
 ## Configuration
 
@@ -90,13 +91,13 @@ Performance: ~4.3 queries/sec per player (the engine processes ~1 cvar callback 
 If `<configsdir>/ktp_cvar.cfg` exists it is `exec`'d at plugin init, for server-side
 overrides. Check it first when server cvar state looks unexplained.
 
-Discord integration uses the shared `discord.ini` config. See [KTP Discord Relay](https://github.com/afraznein/DiscordRelay) for setup.
+Discord integration uses the shared `discord.ini` config. See [KTP Discord Relay](https://github.com/afraznein/KTPDiscordRelay) for setup.
 
 ## Related Projects
 
-- [KTP-ReHLDS](https://github.com/afraznein/KTPReHLDS) — Engine with pfnClientCvarChanged callback
+- [KTP-ReHLDS](https://github.com/afraznein/KTP-ReHLDS) — Engine with pfnClientCvarChanged callback
 - [KTPAMXX](https://github.com/afraznein/KTPAMXX) — AMX Mod X with client_cvar_changed forward
-- [KTP Discord Relay](https://github.com/afraznein/DiscordRelay) — HTTP proxy for Discord
+- [KTP Discord Relay](https://github.com/afraznein/KTPDiscordRelay) — HTTP proxy for Discord
 
 See [CHANGELOG.md](CHANGELOG.md) for version history.
 
