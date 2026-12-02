@@ -34,3 +34,5 @@ jobs:
         run: python3 tools/check_cvar_tables.py
       - name: blocked-cvar bridge for KTPMatchHandler (v7.41)
         run: python3 tools/check_blocked_bridge.py
+      - name: KTPMatchHandler forward signatures and abort handling (v7.47)
+        run: python3 tools/check_match_forwards.py

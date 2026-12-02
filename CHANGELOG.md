@@ -2,6 +2,41 @@
 
 All notable changes to KTP Cvar Checker will be documented in this file.
 
+## 7.47
+
+**An aborted match no longer leaves the net-slice flush running.** KTPMatchHandler fires
+`ktp_match_aborted`, not `ktp_match_end`, on `.forcereset`, a second-half `.cancel` and an
+abandoned pending half. This plugin had no handler for it, so after a `.forcereset` the 10 s
+`ktp_net_flush <match> <half>` task kept closing engine net slices under the reset match for
+the rest of the map, and every later `NETOBS_SNAPSHOT` carried the dead match id until the
+next `ktp_match_start`: non-match play filed as a match half. The new handler stops the task,
+sends one final flush only if a live half was being sliced (when it was not, `ktp_half_end`
+already closed that half, and flushing again would file the play since then under it), writes
+a `why=aborted` snapshot line and clears the match id and half. It does this for every
+`reason`, so `abandoned_ot` (added by KTPMatchHandler for an abandoned overtime) is covered
+without a change here.
+
+**The match-handler forwards come from `ktp_matchhandler.inc`.** They were declared by hand
+with untagged parameters, so a reordered or added parameter in KTPMatchHandler would have
+compiled and been read silently wrong. The include is vendored in `include/` (CI builds with
+it); `compile.sh` prefers a sibling KTPMatchHandler checkout and warns when the two differ,
+as KTPHLTVRecorder already does.
+
+**`hud_takesshots` is re-queried for every player at go-live.** It is enforced only in
+competitive matches, and KTPMatchHandler sets the competitive flag just before
+`ktp_match_start`. Until now nothing re-checked it at that moment, so the standard rotation
+could take up to about 19 s to reach it in the first live half. One query per settled player,
+counted by the silent-client tripwire like any rotation query.
+
+**Removed `gs_enforcing_cvar`.** It was meant to skip the echo of this plugin's own
+correction, but it was set one frame after that response had already been handled, so the
+only thing it could ever skip was another plugin's query response for the same cvar.
+
+A comment said Discord alerts are off by default; `ktp_cvar_discord` defaults to `1`.
+
+`tools/check_match_forwards.py` holds all of the above, each rule with a mutation that must
+fail it, and runs in Source Invariants.
+
 ## 7.46
 
 **`cl_upspeed` is now observed, and nothing else changes.** The DoD client registers it, 7.13
