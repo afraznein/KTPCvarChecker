@@ -74,6 +74,7 @@ changes. Coordination workstream `netcode-player-settings` (FINDING_chat-anchors
 
 ## Unreleased
 
+- Refreshed the vendored `include/ktp_matchhandler.inc` from KTPMatchHandler `main`. Comment-only (the `abandoned_ot` reason and the "2nd half abandoned" wording); forward signatures are unchanged, so the built plugin is unaffected.
 - **`data/lang/ktp_cvar.txt` now matches the file the fleet runs, byte for byte (CRLF).** The repo copy
   was LF, lacked the MOTD keys, and still had the pre-7.38 layout, so pushing it through the
   distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
