@@ -2,6 +2,14 @@
 
 All notable changes to KTP Cvar Checker will be documented in this file.
 
+## Unreleased
+
+- Refreshed the vendored `include/ktp_matchhandler.inc` from KTPMatchHandler `main`. Comment-only (the `abandoned_ot` reason and the "2nd half abandoned" wording); forward signatures are unchanged, so the built plugin is unaffected.
+- **`data/lang/ktp_cvar.txt` now matches the file the fleet runs, byte for byte (CRLF).** The repo copy
+  was LF, lacked the MOTD keys, and still had the pre-7.38 layout, so pushing it through the
+  distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
+  `%s`, matching the bound string 7.38 passes. Live md5 `9bde50a64dba40c92eaf58134cca6616`.
+
 ## 7.47
 
 **An aborted match no longer leaves the net-slice flush running.** KTPMatchHandler fires
@@ -71,14 +79,6 @@ From 7.44 a global task issues `ktp_net_flush <match> <half>` every 60 s from `k
 half-end and match-end flushes cancel it and close the last partial minute. Rows keep the same
 `half` label, so a half is the sum of its minutes. About 20 lines per player per half; nothing else
 changes. Coordination workstream `netcode-player-settings` (FINDING_chat-anchors_20261024.md).
-
-## Unreleased
-
-- Refreshed the vendored `include/ktp_matchhandler.inc` from KTPMatchHandler `main`. Comment-only (the `abandoned_ot` reason and the "2nd half abandoned" wording); forward signatures are unchanged, so the built plugin is unaffected.
-- **`data/lang/ktp_cvar.txt` now matches the file the fleet runs, byte for byte (CRLF).** The repo copy
-  was LF, lacked the MOTD keys, and still had the pre-7.38 layout, so pushing it through the
-  distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
-  `%s`, matching the bound string 7.38 passes. Live md5 `9bde50a64dba40c92eaf58134cca6616`.
 
 ## 7.43
 

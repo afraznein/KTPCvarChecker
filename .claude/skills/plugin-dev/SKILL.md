@@ -5,8 +5,8 @@ description: Use BEFORE writing or modifying any KTPCvarChecker Pawn code — cv
 
 # KTPCvarChecker Development
 
-This plugin runs real-time client cvar enforcement on a production fleet (24
-instances) with active competitive players. Follow every rule below; when a
+This plugin runs real-time client cvar enforcement on the production fleet with
+active competitive players. Follow every rule below; when a
 rule and your instinct disagree, the rule wins — each one was paid for with a
 production incident or a confirmed review finding.
 
@@ -166,9 +166,13 @@ out to the scratch dir over running tools "in place".
 2. **Compile**: `wsl bash -c "cd '/mnt/n/Nein_/KTP Git Projects/KTPCvarChecker' && bash compile.sh"`
    (outputs `compiled/ktp_cvar.amxx`, auto-stages to the KTP DoD Server test tree).
 3. **Review**: `ktp-code-review` agent before any fleet stage.
-4. **Fleet stage**: deploy as `ktp_cvar.amxx.new` via paramiko (see root
-   CLAUDE.md § SSH); verify staged md5 on all 24 active instances.
-5. **Post-activation verify** (after the nightly): 24/24 on the new md5, no
-   leftover `.new`, and check `/tmp` for cores — `find /tmp -maxdepth 1 -name
-   'core.*' -mtime -1` on every host. A game-tree core search proves nothing
-   (matches only core.so/core.ini/core.wav).
+4. **Fleet stage**: `KTPInfrastructure/scripts/stage-wave.py`, run through
+   `run-fleet-script.py` from a detached worktree at `origin/main`, with
+   `--pull-live <dir>` (the fleet keeps no rollback copy) and an
+   `--expect ktp_cvar.amxx=<md5>` pin. It stages `ktp_cvar.amxx.new` for the
+   03:00 ET swap and verifies the staged md5 on every target instance.
+5. **Post-activation verify** (after the nightly): every instance on the new
+   md5, no leftover `.new`, and check `/tmp` for cores — `find /tmp -maxdepth 1
+   -name 'core.*' ! -name '*.bt' ! -name '*.reported' -mtime -1` on every host
+   (without the exclusions the crash reporter's sidecars count as cores). A
+   game-tree core search proves nothing (matches only core.so/core.ini/core.wav).

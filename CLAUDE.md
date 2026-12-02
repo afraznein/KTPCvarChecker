@@ -40,6 +40,8 @@ This will:
 - `compile.sh` - WSL compile script
 - `include/ktp_matchhandler.inc` - vendored KTPMatchHandler forward declarations (CI builds with it; `compile.sh` prefers a sibling KTPMatchHandler checkout and warns on drift). Refresh it when the forwards change
 - `compiled/` - Compiled .amxx output
+- `data/lang/ktp_cvar.txt` - Lang dictionary (see § Lang file)
+- `tools/` - CI source checks (cvar tables, published list, interp pairing, enforce round trip, blocked bridge, match forwards)
 
 ⛔ **This repo carries NO map assets, and an audit figure says otherwise.** The 2026-09-11
 `KTP Git Projects` disk audit kept `Defunct/KTPCvarChecker` on the grounds that it held "~50
@@ -108,11 +110,11 @@ artifacts — `strings` on the file returns nothing.
 
 ## Server Deployment
 
-Deploy compiled plugin to production servers using Python/Paramiko.
-
-**Remote Path:** `~/dod-{port}/serverfiles/dod/addons/ktpamx/plugins/ktp_cvar.amxx`
-
-See `N:\Nein_\KTP Git Projects\CLAUDE.md` for paramiko SSH documentation.
+A new build is staged as `ktp_cvar.amxx.new` in each instance's plugins dir
+(`~/dod-{port}/serverfiles/dod/addons/ktpamx/plugins/`) and swaps in at the 03:00 ET nightly
+restart — the only activation path; extension mode never reloads plugins on map change. Stage a
+wave with `KTPInfrastructure/scripts/stage-wave.py`, never by writing `ktp_cvar.amxx` directly.
+The live build's md5 is recorded outside this repo (the root `fleet-versions` skill), not here.
 
 ## Related Projects
 - `N:\Nein_\KTP Git Projects\KTPAMXX` - Custom AMX Mod X fork (compiler source)
@@ -120,9 +122,10 @@ See `N:\Nein_\KTP Git Projects\CLAUDE.md` for paramiko SSH documentation.
 - `N:\Nein_\KTP Git Projects\KTP DoD Server` - Test server with staged plugins
 
 ## Key Files to Update on Version Bump
-1. `ktp_cvar.sma` - `#define PLUGIN_VERSION`
-2. Update any CHANGELOG.md or README.md if present
+1. `ktp_cvar.sma` - `#define PLUGIN_VERSION` and the header comment's `Current Version:` / `Release Date:` lines
+2. `CHANGELOG.md` - Add new version section
+3. `README.md` - Update version in header
 
 ## Lang file
 
-`data/lang/ktp_cvar.txt` is the fleet's live file byte for byte, CRLF included. The distributor overwrites whole files, so a repo copy that drifts from the live one strips keys on all 24 servers when pushed; compare md5s before shipping it.
+`data/lang/ktp_cvar.txt` is the fleet's live file byte for byte, CRLF included. The distributor overwrites whole files, so a repo copy that drifts from the live one strips keys on every server when pushed; compare md5s before shipping it.
