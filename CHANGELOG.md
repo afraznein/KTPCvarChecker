@@ -10,6 +10,25 @@ All notable changes to KTP Cvar Checker will be documented in this file.
   distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
   `%s`, matching the bound string 7.38 passes. Live md5 `9bde50a64dba40c92eaf58134cca6616`.
 
+## 7.48
+
+**A client value is syntax-checked before it is judged.** Both response paths converted the
+client's raw string with core `floatstr()`, which returns 0.0 for a string of 60 or more
+characters and otherwise is glibc `atof`. So `gl_picmip 2.000…` padded past 59 characters read
+as 0.0 and passed every "must be 0" rule (`r_fullbright`, `gl_picmip`, `r_lightmap`, and
+`cl_bob`, whose range starts at 0), with no correction and no log line; and `nan` matched every
+exact value, because NaN makes the tolerance compare true. Hex and exponent forms could also
+read differently on the server and the client. A value must now be a plain decimal
+(`[-]digits[.digits]` or `[-].digits`) of at most 32 characters, which every table string is and
+which stays under `floatstr`'s limit. Anything else is a violation: an exact cvar is corrected
+to its value, a range cvar to its ceiling (a malformed value is chosen, never inherited, so it
+blocks after the usual attempts like any other over-ceiling value, `ex_interp` included). The
+client's `Bad CVAR request` answer for a cvar it does not register still reads as 0.0, so an
+absent cvar is not corrected on every poll. The violation log shows the player's value as
+`0.000000` for these, since there is no number to print.
+
+`tools/check_client_value.py` (Source Invariants CI) holds it, with seven mutation controls.
+
 ## 7.47
 
 **An aborted match no longer leaves the net-slice flush running.** KTPMatchHandler fires

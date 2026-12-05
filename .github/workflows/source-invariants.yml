@@ -36,3 +36,5 @@ jobs:
         run: python3 tools/check_blocked_bridge.py
       - name: KTPMatchHandler forward signatures and abort handling (v7.47)
         run: python3 tools/check_match_forwards.py
+      - name: client values syntax-checked before judging (v7.48)
+        run: python3 tools/check_client_value.py

@@ -72,7 +72,8 @@ def check(ok: bool, label: str, detail: str = "") -> None:
 # ===========================================================================
 
 def f32(s: str) -> float:
-    """AMXX floatstr(): (float)atof(s). struct does the same two-step rounding."""
+    """AMXX floatstr(): (float)atof(s); also 0.0 for an empty or 60+ character string,
+    which table strings never are. struct does the same two-step rounding."""
     return struct.unpack("f", struct.pack("f", float(s)))[0]
 
 
