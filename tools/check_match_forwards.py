@@ -13,6 +13,11 @@
     adds reasons (abandoned_ot) without changing the signature.
   * ktp_match_start re-queries hud_takesshots for every settled player, so the
     competitive-only check does not wait for the standard rotation after go-live.
+  * ktp_half_end clears the half after its flush and boundary lines (v7.49), so
+    lines written at halftime are not labelled half 1; the match id is kept.
+  * fn_netsnap_note compares the truncated copy it stores, never the full answer
+    (v7.49): a value longer than the slot never equals its copy and logged a
+    "change" on every poll.
   * gs_enforcing_cvar stays gone. It was set one frame after the response it was
     meant to skip, so it only ever swallowed another plugin's query response.
 
@@ -98,6 +103,27 @@ def problems(src: str, inc: str) -> list[str]:
         if need not in rq:
             out.append(f"fn_requery_takesshots lacks {need}")
 
+    he = body_of(src, "ktp_half_end")
+    reset = he.find("gi_netHalf = 0")
+    if reset < 0:
+        out.append("ktp_half_end leaves the half set through halftime")
+    elif reset < he.find('fn_netsnap_boundary("half_end")') or reset < he.find("ktp_net_flush"):
+        out.append("ktp_half_end clears the half before its flush or boundary lines")
+    if "gs_netMatchId[0] = 0" in he:
+        out.append("ktp_half_end clears the match id")
+
+    ns = body_of(src, "fn_netsnap_note")
+    m = re.search(r"copy\(\s*(\w+)\s*,\s*charsmax\(\s*\1\s*\)\s*,\s*s_VALUE\s*\)", ns)
+    if not m:
+        out.append("fn_netsnap_note does not truncate the answer before comparing")
+    else:
+        v = m.group(1)
+        cmp_ = re.search(r"equal\(\s*gs_netSnap\[id\]\[k\]\s*,\s*" + v + r"\s*\)", ns)
+        if not cmp_ or cmp_.start() < m.start():
+            out.append("fn_netsnap_note does not compare the truncated copy")
+    if re.search(r"equal\(\s*gs_netSnap\[id\]\[k\]\s*,\s*s_VALUE\s*\)", ns):
+        out.append("fn_netsnap_note compares the full answer with the stored copy")
+
     if "gs_enforcing_cvar" in code:
         out.append("gs_enforcing_cvar is back")
     return out
@@ -128,6 +154,15 @@ MUTATIONS = [
     ("re-query skips liveness accounting",
      lambda s, i: (re.sub(r"(stock fn_requery_takesshots\(\).*?)\n\s*fn_note_query_sent\(id\)", r"\1", s,
                           count=1, flags=re.S), i)),
+    ("half kept through halftime",
+     lambda s, i: (re.sub(r"(public ktp_half_end\(.*?)\n\s*gi_netHalf = 0", r"\1", s, count=1, flags=re.S), i)),
+    ("half cleared before the boundary lines",
+     lambda s, i: (s.replace('\tfn_netsnap_boundary("half_end")\n'
+                             '\t// Halftime is not half 1; snapshot lines until the next start carry half=0.\n'
+                             '\tgi_netHalf = 0',
+                             '\tgi_netHalf = 0\n\tfn_netsnap_boundary("half_end")'), i)),
+    ("snapshot compares the full answer",
+     lambda s, i: (s.replace("equal(gs_netSnap[id][k], v)", "equal(gs_netSnap[id][k], s_VALUE)"), i)),
     ("dead guard restored",
      lambda s, i: (s.replace("new bool:gb_queryJustHandled", "new gs_enforcing_cvar[33][32]\nnew bool:gb_queryJustHandled"), i)),
 ]

@@ -10,6 +10,27 @@ All notable changes to KTP Cvar Checker will be documented in this file.
   distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
   `%s`, matching the bound string 7.38 passes. Live md5 `9bde50a64dba40c92eaf58134cca6616`.
 
+## 7.49
+
+**A long net cvar value no longer logs a snapshot "change" on every poll.** `fn_netsnap_note`
+stored an 11-character copy of each net cvar's value but compared the stored copy with the full
+answer, so a value of 12 or more characters (`rate 100000.00000` is in range) never matched and
+wrote a `NETOBS_SNAPSHOT why=change` line every time the cvar was answered. `rate`,
+`cl_updaterate`, `cl_cmdrate` and `ex_interp` are priority cvars, so one long value wrote about
+15 lines a minute for that player, each one a `ktp_client_settings` row, and on a full server
+enough to push other players' lines out of the aggregator's read window. The value is now
+truncated first and the truncated copy is compared. (7.48's 32-character cap does not remove
+this: 12 to 32 characters is still a valid value.)
+
+**Snapshot lines written at halftime carry `half=0`.** `ktp_half_end` left the half at 1, so
+after the halftime level change every player's reconnect `first` line, and any `change` during
+ready-up, was labelled `half=1`, and a "latest half-1 settings" query returned what the player
+set for half 2. The half is now cleared after the half-end flush and boundary lines (which still
+say half 1) and set again by the next `ktp_match_start`; the match id is kept. The aggregator
+already stores 0 as NULL.
+
+The `ktp_match_aborted` comment now says it closes for any reason, which it does.
+
 ## 7.48
 
 **A client value is syntax-checked before it is judged.** Both response paths converted the

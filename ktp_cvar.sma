@@ -2,10 +2,12 @@
  *   Title:    KTP Cvar Settings (fcos)
  *   Author:   Nein_
  *
- *   Current Version:   7.48
+ *   Current Version:   7.49
  *   Release Date:      2026-12-05
  *
  *   Changelog:
+ *   7.49 2026-12-05 - A net cvar value of 12+ characters no longer logs a NETOBS_SNAPSHOT "change"
+ *                     on every poll. Snapshot lines written at halftime carry half=0, not half=1.
  *   7.48 2026-12-05 - Client values must be a plain decimal of at most 32 characters before they
  *                     are judged; anything else is a violation. A 60+ character value read as 0.0
  *                     and "nan" matched every exact value, so both passed the rules.
@@ -324,7 +326,7 @@
 // ============================================================================
 
 #define PLUGIN_NAME    "KTP Cvar Checker"
-#define PLUGIN_VERSION "7.48"
+#define PLUGIN_VERSION "7.49"
 #define PLUGIN_AUTHOR  "Nein_"
 new const gs_year     = 2026;
 
@@ -1468,9 +1470,13 @@ stock fn_netsnap_note(id, cvar_index, const s_VALUE[]) {
 	if (k < 0 || k >= NETSNAP_COUNT)
 		return
 	new bit = 1 << k
-	if ((gi_netSnapKnown[id] & bit) && equal(gs_netSnap[id][k], s_VALUE))
+	// Compare what is stored: a longer value never equals its truncated copy,
+	// so comparing the full string logged a "change" on every poll.
+	new v[NETSNAP_LEN]
+	copy(v, charsmax(v), s_VALUE)
+	if ((gi_netSnapKnown[id] & bit) && equal(gs_netSnap[id][k], v))
 		return
-	copy(gs_netSnap[id][k], NETSNAP_LEN - 1, s_VALUE)
+	copy(gs_netSnap[id][k], NETSNAP_LEN - 1, v)
 	new bool:wasComplete = (gi_netSnapKnown[id] == NETSNAP_ALL)
 	gi_netSnapKnown[id] |= bit
 	if (gi_netSnapKnown[id] == NETSNAP_ALL)
@@ -1546,6 +1552,8 @@ public ktp_half_end(const matchId[], const map[], MatchType:matchType, half, tea
 	remove_task(TASK_NETFLUSH_MINUTE)
 	server_cmd("ktp_net_flush %s %d", matchId, half)
 	fn_netsnap_boundary("half_end")
+	// Halftime is not half 1; snapshot lines until the next start carry half=0.
+	gi_netHalf = 0
 }
 
 public ktp_match_end(const matchId[], const map[], MatchType:matchType, team1Score, team2Score) {
@@ -1556,7 +1564,7 @@ public ktp_match_end(const matchId[], const map[], MatchType:matchType, team1Sco
 	gi_netHalf = 0
 }
 
-// .forcereset, a 2nd-half .cancel, or an abandoned pending half: no ktp_match_end follows.
+// Any abort reason (.forcereset, a 2nd-half .cancel, an abandoned half or OT round): no ktp_match_end follows.
 // Flush only if a live half was being sliced; otherwise half_end already closed it, and
 // a flush now would file the non-match play since then under that half.
 public ktp_match_aborted(const matchId[], const map[], MatchType:matchType, const reason[]) {
