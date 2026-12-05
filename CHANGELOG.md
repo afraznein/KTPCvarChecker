@@ -4,6 +4,8 @@ All notable changes to KTP Cvar Checker will be documented in this file.
 
 ## Unreleased
 
+- **`compile.sh` now refuses to build when the sibling KTPMatchHandler checkout's `ktp_matchhandler.inc` differs from the vendored copy** (it used to warn and build with the sibling's). A sibling on a stale branch could build the fleet artifact against old forward signatures while CI stayed green on the vendored copy. `KTP_ALLOW_MH_INC_DRIFT=1` builds anyway. A new Source Invariants job fetches the include from KTPMatchHandler `main` and fails when the vendored copy differs, so a refresh is owed the moment the upstream copy moves.
+- Refreshed the vendored include again from KTPMatchHandler `main` (`fc50279`): comment-only, it names the new `abandoned_regulation` abort reason. Signatures are unchanged, so the built plugin is unaffected.
 - Refreshed the vendored `include/ktp_matchhandler.inc` from KTPMatchHandler `main`. Comment-only (the `abandoned_ot` reason and the "2nd half abandoned" wording); forward signatures are unchanged, so the built plugin is unaffected.
 - **`data/lang/ktp_cvar.txt` now matches the file the fleet runs, byte for byte (CRLF).** The repo copy
   was LF, lacked the MOTD keys, and still had the pre-7.38 layout, so pushing it through the
