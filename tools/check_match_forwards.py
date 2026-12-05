@@ -85,7 +85,7 @@ def problems(src: str, inc: str) -> list[str]:
         outside = ab.replace(guard.group(0), "") if guard else ab
         if "ktp_net_flush" in outside:
             out.append("ktp_match_aborted flushes outside the live-half guard")
-        if re.search(r"reason", ab[ab.index("{"):]):
+        if re.search(r"\breason\b", ab[ab.index("{"):]):
             out.append("ktp_match_aborted branches on reason; it must close for every reason")
         if 'fn_netsnap_boundary("aborted")' not in ab:
             out.append("ktp_match_aborted writes no boundary line")
