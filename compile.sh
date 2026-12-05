@@ -110,6 +110,9 @@ cp -r "$KTPAMXX_INCLUDES" "$TEMP_BUILD/include"
 # ktp_matchhandler.inc declares KTPMatchHandler's forwards, so a handler here whose
 # signature drifts fails the compile instead of reading the wrong arguments. Prefer
 # the MatchHandler checkout's copy; the vendored include/ copy is what CI builds with.
+# A difference is fatal: a sibling checkout on a stale branch would otherwise build
+# the fleet artifact against old signatures while CI stays green on the vendored one.
+# KTP_ALLOW_MH_INC_DRIFT=1 builds anyway, with the sibling's copy.
 MH_INC=""
 if [ -n "${KTPMATCHHANDLER_ROOT:-}" ]; then
     MH_INC="$KTPMATCHHANDLER_ROOT/ktp_matchhandler.inc"
@@ -121,7 +124,14 @@ if [ -n "$MH_INC" ] && [ -f "$MH_INC" ]; then
     sed 's/\r$//' "$MH_INC" > "$TEMP_BUILD/include/ktp_matchhandler.inc"
     echo "[INFO] ktp_matchhandler.inc: $MH_INC"
     if ! sed 's/\r$//' "$VENDORED_MH_INC" | cmp -s - "$TEMP_BUILD/include/ktp_matchhandler.inc"; then
-        echo "[WARN] include/ktp_matchhandler.inc differs from the KTPMatchHandler copy -- refresh it so CI builds the same signatures."
+        if [ "${KTP_ALLOW_MH_INC_DRIFT:-0}" = "1" ]; then
+            echo "[WARN] include/ktp_matchhandler.inc differs from $MH_INC; building with the latter (KTP_ALLOW_MH_INC_DRIFT=1)."
+        else
+            echo "[ERROR] include/ktp_matchhandler.inc differs from $MH_INC."
+            echo "        Put the KTPMatchHandler checkout on the commit you mean to build against and"
+            echo "        refresh the vendored copy from it, or set KTP_ALLOW_MH_INC_DRIFT=1."
+            exit 1
+        fi
     fi
 elif [ -n "${KTPMATCHHANDLER_ROOT:-}" ]; then
     echo "[ERROR] KTPMATCHHANDLER_ROOT is set but has no ktp_matchhandler.inc: $MH_INC"

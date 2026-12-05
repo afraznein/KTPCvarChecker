@@ -38,7 +38,7 @@ This will:
 ## Project Structure
 - `ktp_cvar.sma` - Main plugin source
 - `compile.sh` - WSL compile script
-- `include/ktp_matchhandler.inc` - vendored KTPMatchHandler forward declarations (CI builds with it; `compile.sh` prefers a sibling KTPMatchHandler checkout and warns on drift). Refresh it when the forwards change
+- `include/ktp_matchhandler.inc` - vendored KTPMatchHandler forward declarations (CI builds with it; `compile.sh` prefers a sibling KTPMatchHandler checkout and fails when the two differ unless `KTP_ALLOW_MH_INC_DRIFT=1`; CI fails when it differs from KTPMatchHandler `main`). Refresh it whenever KTPMatchHandler's copy changes
 - `compiled/` - Compiled .amxx output
 - `data/lang/ktp_cvar.txt` - Lang dictionary (see § Lang file)
 - `tools/` - CI source checks (cvar tables, published list, interp pairing, enforce round trip, blocked bridge, match forwards)
