@@ -2,10 +2,13 @@
  *   Title:    KTP Cvar Settings (fcos)
  *   Author:   Nein_
  *
- *   Current Version:   7.47
- *   Release Date:      2026-12-02
+ *   Current Version:   7.48
+ *   Release Date:      2026-12-05
  *
  *   Changelog:
+ *   7.48 2026-12-05 - Client values must be a plain decimal of at most 32 characters before they
+ *                     are judged; anything else is a violation. A 60+ character value read as 0.0
+ *                     and "nan" matched every exact value, so both passed the rules.
  *   7.47 2026-12-02 - ktp_match_aborted closes the net-slice flush (it ran on under the dead match id
  *                     after .forcereset / 2nd-half .cancel / abandon). Forwards come from
  *                     ktp_matchhandler.inc. hud_takesshots re-queried for everyone at go-live.
@@ -321,7 +324,7 @@
 // ============================================================================
 
 #define PLUGIN_NAME    "KTP Cvar Checker"
-#define PLUGIN_VERSION "7.47"
+#define PLUGIN_VERSION "7.48"
 #define PLUGIN_AUTHOR  "Nein_"
 new const gs_year     = 2026;
 
@@ -338,6 +341,13 @@ new const inverse_p[] = "-0.022";
 
 // Precision constant for float comparisons
 new const Float: FLOAT_PRECISION = 0.00005;
+
+// Longest client value judged at all. Core floatstr() returns 0.0 for 60+
+// characters, which would pass every "must be 0" rule.
+#define CLIENT_VALUE_MAX_LEN 32
+// A client's answer for a cvar it does not register. It parses to 0.0 as it always
+// has; treating it as malformed would correct every client on every poll.
+new const CVAR_ABSENT_REPLY[] = "Bad CVAR request";
 
 // Array size constants
 #define TOTAL_CVARS 32
@@ -903,7 +913,11 @@ public client_cvar_changed(id, const cvar[], const value[]) {
 	new ci
 	if (TrieGetCell(g_cvarIndexTrie, cvar, ci)) {
 		fn_note_tier_response(id, ci)
-		new Float:valueFromPlayer = floatstr(value)
+		new Float:valueFromPlayer
+		if (!fn_client_value(value, valueFromPlayer)) {
+			fn_reject_client_value(id, ci)
+			return PLUGIN_CONTINUE
+		}
 
 		if (ci >= MIN_MAX_CVAR_START) {
 			fn_checkaltallowed(id, ci, cvar, valueFromPlayer,
@@ -1123,7 +1137,6 @@ public fn_query_parallel(id) {
 public fn_querycvar(id, const s_CVARNAME[], const s_VALUE[]) {
 	if (id < 1 || id > MAX_PLAYERS) return
 	fn_note_response(id)
-	new Float:valueFromPlayer = floatstr(s_VALUE)
 
 	// Find cvar index via Trie (O(1) hash lookup instead of O(n) linear scan)
 	new cvar_index
@@ -1136,6 +1149,12 @@ public fn_querycvar(id, const s_CVARNAME[], const s_VALUE[]) {
 
 	fn_note_tier_response(id, cvar_index)
 	fn_netsnap_note(id, cvar_index, s_VALUE)
+
+	new Float:valueFromPlayer
+	if (!fn_client_value(s_VALUE, valueFromPlayer)) {
+		fn_reject_client_value(id, cvar_index)
+		return
+	}
 
 	if (cvar_index >= MIN_MAX_CVAR_START) {
 		fn_checkaltallowed(id, cvar_index, s_CVARNAME, valueFromPlayer,
@@ -1783,6 +1802,38 @@ stock fn_infochanged_process(id) {
 // ============================================================================
 // CVAR VALIDATION FUNCTIONS
 // ============================================================================
+
+// Plain decimal only: [-]digits[.digits] or [-].digits. glibc atof also reads nan,
+// inf, hex and exponents, and the client's runtime may read them differently.
+stock bool:fn_client_value(const s[], &Float:v) {
+	if (equal(s, CVAR_ABSENT_REPLY)) {
+		v = 0.0
+		return true
+	}
+	new i = 0, digits = 0, bool:dot = false
+	if (s[i] == '-')
+		i++
+	for (; s[i] != EOS; i++) {
+		if (i >= CLIENT_VALUE_MAX_LEN)
+			return false
+		if (s[i] >= '0' && s[i] <= '9')
+			digits++
+		else if (s[i] == '.' && !dot)
+			dot = true
+		else
+			return false
+	}
+	if (!digits)
+		return false
+	v = floatstr(s)
+	return true
+}
+
+// An unreadable value is chosen, never inherited, so a range cvar goes to its
+// ceiling: that path blocks after MAX_ENFORCE_ATTEMPTS, ex_interp included.
+stock fn_reject_client_value(id, cvar_index) {
+	defer_enforcement(id, cvar_index, 0.0, cvar_index >= MIN_MAX_CVAR_START)
+}
 
 public fn_checkvalues(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer, Float: calFloatValue, const s_VALUE[], const s_CALVALUE[]) {
 	new bool: isInvalid = false
