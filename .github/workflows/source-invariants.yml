@@ -36,3 +36,20 @@ jobs:
         run: python3 tools/check_blocked_bridge.py
       - name: KTPMatchHandler forward signatures and abort handling (v7.47)
         run: python3 tools/check_match_forwards.py
+
+  # The vendored include is what CI compiles against; it must be KTPMatchHandler
+  # main's copy, or CI checks signatures the fleet build does not use.
+  matchhandler-include:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: vendored ktp_matchhandler.inc equals KTPMatchHandler main
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o /tmp/upstream.inc \
+            https://raw.githubusercontent.com/afraznein/KTPMatchHandler/main/ktp_matchhandler.inc
+          grep -q '^forward ktp_match_start' /tmp/upstream.inc
+          if ! diff -u <(sed 's/\r$//' include/ktp_matchhandler.inc) <(sed 's/\r$//' /tmp/upstream.inc); then
+            echo "::error::include/ktp_matchhandler.inc differs from KTPMatchHandler main; refresh the vendored copy."
+            exit 1
+          fi
