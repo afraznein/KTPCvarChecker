@@ -2,10 +2,13 @@
  *   Title:    KTP Cvar Settings (fcos)
  *   Author:   Nein_
  *
- *   Current Version:   7.49
+ *   Current Version:   7.50
  *   Release Date:      2026-12-05
  *
  *   Changelog:
+ *   7.50 2026-12-05 - ktp_match_end flushes the net slice only while a half is live, as ktp_match_aborted
+ *                     does; a match finalized on the next map no longer files the level change under
+ *                     the dead half. Both gate on a live-half flag, not on the flush task existing.
  *   7.49 2026-12-05 - A net cvar value of 12+ characters no longer logs a NETOBS_SNAPSHOT "change"
  *                     on every poll. Snapshot lines written at halftime carry half=0, not half=1.
  *   7.48 2026-12-05 - Client values must be a plain decimal of at most 32 characters before they
@@ -326,7 +329,7 @@
 // ============================================================================
 
 #define PLUGIN_NAME    "KTP Cvar Checker"
-#define PLUGIN_VERSION "7.49"
+#define PLUGIN_VERSION "7.50"
 #define PLUGIN_AUTHOR  "Nein_"
 new const gs_year     = 2026;
 
@@ -656,6 +659,8 @@ new gs_netSnap[MAX_PLAYERS + 1][NETSNAP_COUNT][NETSNAP_LEN]
 new gi_netSnapKnown[MAX_PLAYERS + 1]     // bitmask over the five
 new gs_netMatchId[64]
 new gi_netHalf
+// Set at go-live, cleared at every half/match close and per map; a task cannot stand in for it.
+new bool:gb_netHalfLive
 // Guards float equality at the boundary (ex_interp 0.01 vs 1/100). Sized for
 // float representation error, which is ~1e-9 at these magnitudes -- 1e-4 was
 // three orders larger than that and silently excused a real 0.1ms shortfall.
@@ -806,6 +811,8 @@ public plugin_init() {
 	}
 	gb_lagcompHeartbeatDone = false
 	gb_netobsHeartbeatDone = false
+	// The flush task dies with the map, so a half cannot still be live after a level change.
+	gb_netHalfLive = false
 
 	// Discord webhook logging now uses shared ktp_discord.inc
 
@@ -1513,6 +1520,7 @@ stock fn_netsnap_boundary(const why[]) {
 public ktp_match_start(const matchId[], const map[], MatchType:matchType, half) {
 	copy(gs_netMatchId, charsmax(gs_netMatchId), matchId)
 	gi_netHalf = half
+	gb_netHalfLive = true
 	// Closes whatever the engine accumulated before live -- warmup, or the
 	// previous half's tail -- under its own label, so the half starts clean.
 	server_cmd("ktp_net_flush %s prelive", matchId)
@@ -1550,15 +1558,21 @@ public fn_netflush_minute() {
 
 public ktp_half_end(const matchId[], const map[], MatchType:matchType, half, team1Score, team2Score) {
 	remove_task(TASK_NETFLUSH_MINUTE)
+	gb_netHalfLive = false
 	server_cmd("ktp_net_flush %s %d", matchId, half)
 	fn_netsnap_boundary("half_end")
 	// Halftime is not half 1; snapshot lines until the next start carry half=0.
 	gi_netHalf = 0
 }
 
+// Also fired from the next map's plugin_cfg for a half that ended across a level change;
+// the slice since then is not that half's play, so only a live half is flushed.
 public ktp_match_end(const matchId[], const map[], MatchType:matchType, team1Score, team2Score) {
 	remove_task(TASK_NETFLUSH_MINUTE)
-	server_cmd("ktp_net_flush %s %d", matchId, gi_netHalf)
+	if (gb_netHalfLive) {
+		gb_netHalfLive = false
+		server_cmd("ktp_net_flush %s %d", matchId, gi_netHalf)
+	}
 	fn_netsnap_boundary("match_end")
 	gs_netMatchId[0] = 0
 	gi_netHalf = 0
@@ -1568,8 +1582,9 @@ public ktp_match_end(const matchId[], const map[], MatchType:matchType, team1Sco
 // Flush only if a live half was being sliced; otherwise half_end already closed it, and
 // a flush now would file the non-match play since then under that half.
 public ktp_match_aborted(const matchId[], const map[], MatchType:matchType, const reason[]) {
-	if (task_exists(TASK_NETFLUSH_MINUTE)) {
-		remove_task(TASK_NETFLUSH_MINUTE)
+	remove_task(TASK_NETFLUSH_MINUTE)
+	if (gb_netHalfLive) {
+		gb_netHalfLive = false
 		server_cmd("ktp_net_flush %s %d", matchId, gi_netHalf)
 	}
 	fn_netsnap_boundary("aborted")
