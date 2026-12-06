@@ -12,6 +12,22 @@ All notable changes to KTP Cvar Checker will be documented in this file.
   distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
   `%s`, matching the bound string 7.38 passes. Live md5 `9bde50a64dba40c92eaf58134cca6616`.
 
+## 7.50
+
+**`ktp_match_end` flushes the net slice only while a half is live.** KTPMatchHandler also fires
+`ktp_match_end` from the next map's `plugin_cfg`, for a regulation half abandoned by a level change
+and for a second half found finished after the fact. The handler flushed unconditionally, so it
+sent one slice labelled with the dead match and half that ran from the last 10 s tick on the old
+map through the level change, and refreshed the engine label so a client dropping in the first
+15 s of the new map was filed under that half. It now flushes only when a half is live, the way
+`ktp_match_aborted` already did.
+
+Both handlers gate on a `gb_netHalfLive` flag instead of `task_exists(TASK_NETFLUSH_MINUTE)`. It is
+set in `ktp_match_start` and cleared in `ktp_half_end`, `ktp_match_end`, `ktp_match_aborted` and
+`plugin_init` (which re-runs per map in extension mode), so each OT round's `ktp_match_start` sets
+it again. `ktp_half_end` still flushes unconditionally. The match-end boundary snapshot and the
+match id / half reset are unchanged. `tools/check_match_forwards.py` holds the gate.
+
 ## 7.49
 
 **A long net cvar value no longer logs a snapshot "change" on every poll.** `fn_netsnap_note`

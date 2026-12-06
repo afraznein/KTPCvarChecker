@@ -11,6 +11,11 @@
     ktp_half_end already closed that half), writes the boundary line, and clears
     the match id and half -- for every reason, never a list, because the handler
     adds reasons (abandoned_ot) without changing the signature.
+  * ktp_match_end flushes under the same gate (v7.50): the handler also fires it
+    from the next map's plugin_cfg, after the half's task died with the map.
+    Both gate on gb_netHalfLive, never on the flush task existing. Only
+    ktp_match_start sets it; ktp_half_end, ktp_match_end, ktp_match_aborted and
+    plugin_init (which re-runs per map) clear it.
   * ktp_match_start re-queries hud_takesshots for every settled player, so the
     competitive-only check does not wait for the standard rotation after go-live.
   * ktp_half_end clears the half after its flush and boundary lines (v7.49), so
@@ -54,6 +59,40 @@ def public_sig(src: str, name: str) -> str | None:
     return norm(m.group(1)) if m else None
 
 
+def live_half_gate(src: str, name: str) -> list[str]:
+    out = []
+    body = body_of(src, name)
+    if "remove_task(TASK_NETFLUSH_MINUTE)" not in body:
+        out.append(f"{name} does not stop the flush task")
+    if "task_exists(TASK_NETFLUSH_MINUTE)" in body:
+        out.append(f"{name} reads the flush task as a live half")
+    guard = re.search(r"if\s*\(\s*gb_netHalfLive\s*\)\s*\{(.*?)\}", body, re.S)
+    if not guard:
+        out.append(f"{name} does not gate its flush on gb_netHalfLive")
+        return out
+    inner = guard.group(1)
+    if not re.search(r'server_cmd\("ktp_net_flush %s %d",\s*matchId,\s*gi_netHalf\)', inner):
+        out.append(f"{name} sends no final flush for the live half")
+    if not re.search(r"gb_netHalfLive\s*=\s*false", body):
+        out.append(f"{name} does not clear gb_netHalfLive")
+    if "ktp_net_flush" in body.replace(guard.group(0), ""):
+        out.append(f"{name} flushes outside the live-half guard")
+    return out
+
+
+def live_half_flag(src: str) -> list[str]:
+    out = []
+    code = strip_comments(src)
+    setters = [f for f in re.findall(r"^(?:public|stock)\s+(?:\w+:)?(\w+)\s*\(", code, re.M)
+               if re.search(r"gb_netHalfLive\s*=\s*true", body_of(src, f))]
+    if setters != ["ktp_match_start"]:
+        out.append(f"gb_netHalfLive is set in {setters or 'no function'}, not only ktp_match_start")
+    for name in ("plugin_init", "ktp_half_end"):
+        if not re.search(r"gb_netHalfLive\s*=\s*false", body_of(src, name)):
+            out.append(f"{name} does not clear gb_netHalfLive")
+    return out
+
+
 def problems(src: str, inc: str) -> list[str]:
     out = []
     code = strip_comments(src)
@@ -71,20 +110,12 @@ def problems(src: str, inc: str) -> list[str]:
         elif mine != fwd[name]:
             out.append(f"{name}({mine}) differs from the include's ({fwd[name]})")
 
+    for name in ("ktp_match_aborted", "ktp_match_end"):
+        out += live_half_gate(src, name)
+    out += live_half_flag(src)
+
     ab = body_of(src, "ktp_match_aborted")
     if ab:
-        guard = re.search(r"if\s*\(\s*task_exists\(TASK_NETFLUSH_MINUTE\)\s*\)\s*\{(.*?)\}", ab, re.S)
-        if not guard:
-            out.append("ktp_match_aborted does not gate its flush on the live-half task")
-        else:
-            inner = guard.group(1)
-            if "remove_task(TASK_NETFLUSH_MINUTE)" not in inner:
-                out.append("ktp_match_aborted does not stop the flush task")
-            if not re.search(r'server_cmd\("ktp_net_flush %s %d",\s*matchId,\s*gi_netHalf\)', inner):
-                out.append("ktp_match_aborted sends no final flush for the live half")
-        outside = ab.replace(guard.group(0), "") if guard else ab
-        if "ktp_net_flush" in outside:
-            out.append("ktp_match_aborted flushes outside the live-half guard")
         if re.search(r"\breason\b", ab[ab.index("{"):]):
             out.append("ktp_match_aborted branches on reason; it must close for every reason")
         if 'fn_netsnap_boundary("aborted")' not in ab:
@@ -129,6 +160,18 @@ def problems(src: str, inc: str) -> list[str]:
     return out
 
 
+def in_fn(src: str, fn: str, old: str, new: str) -> str:
+    """Replace the first `old` inside function `fn` only; unchanged if either is absent."""
+    m = re.search(r"^(?:stock|public)[^\n(]*\b" + re.escape(fn) + r"\s*\(", src, re.M)
+    if not m:
+        return src
+    k = src.find(old, m.end())
+    nxt = re.search(r"^(?:stock|public)\s", src[m.end():], re.M)
+    if k < 0 or (nxt and k >= m.end() + nxt.start()):
+        return src
+    return src[:k] + new + src[k + len(old):]
+
+
 MUTATIONS = [
     ("include dropped", lambda s, i: (s.replace("#include <ktp_matchhandler>", ""), i)),
     ("handler tag drifts",
@@ -143,13 +186,31 @@ MUTATIONS = [
      lambda s, i: (re.sub(r"(public ktp_match_aborted\(.*?)\n\s*remove_task\(TASK_NETFLUSH_MINUTE\)", r"\1", s,
                           count=1, flags=re.S), i)),
     ("aborted flushes unconditionally",
-     lambda s, i: (s.replace("if (task_exists(TASK_NETFLUSH_MINUTE)) {", "if (true) {"), i)),
+     lambda s, i: (in_fn(s, "ktp_match_aborted", "if (gb_netHalfLive) {", "if (true) {"), i)),
     ("aborted keeps the match id",
      lambda s, i: (re.sub(r"(public ktp_match_aborted\(.*?)\n\s*gs_netMatchId\[0\] = 0", r"\1", s,
                           count=1, flags=re.S), i)),
     ("aborted filters on reason",
-     lambda s, i: (s.replace("	if (task_exists(TASK_NETFLUSH_MINUTE)) {",
-                             "	if (equal(reason, \"forcereset\") && task_exists(TASK_NETFLUSH_MINUTE)) {"), i)),
+     lambda s, i: (in_fn(s, "ktp_match_aborted", "if (gb_netHalfLive) {",
+                         "if (equal(reason, \"forcereset\") && gb_netHalfLive) {"), i)),
+    ("match end flushes unconditionally",
+     lambda s, i: (in_fn(s, "ktp_match_end", "if (gb_netHalfLive) {", "if (true) {"), i)),
+    ("match end gates on the task again",
+     lambda s, i: (in_fn(s, "ktp_match_end", "if (gb_netHalfLive) {",
+                         "if (task_exists(TASK_NETFLUSH_MINUTE)) {"), i)),
+    ("match end flushes outside the gate",
+     lambda s, i: (in_fn(s, "ktp_match_end", "\tif (gb_netHalfLive) {",
+                         "\tserver_cmd(\"ktp_net_flush %s %d\", matchId, gi_netHalf)\n\tif (gb_netHalfLive) {"), i)),
+    ("match end leaves the flag set",
+     lambda s, i: (in_fn(s, "ktp_match_end", "\t\tgb_netHalfLive = false\n", ""), i)),
+    ("go-live does not set the flag",
+     lambda s, i: (in_fn(s, "ktp_match_start", "\tgb_netHalfLive = true\n", ""), i)),
+    ("flag survives a map change",
+     lambda s, i: (in_fn(s, "plugin_init", "\tgb_netHalfLive = false\n", ""), i)),
+    ("half end leaves the flag set",
+     lambda s, i: (in_fn(s, "ktp_half_end", "\tgb_netHalfLive = false\n", ""), i)),
+    ("flag set outside go-live",
+     lambda s, i: (in_fn(s, "fn_netflush_minute", "{\n", "{\n\tgb_netHalfLive = true\n"), i)),
     ("go-live re-query removed", lambda s, i: (s.replace("\tfn_requery_takesshots()\n", ""), i)),
     ("re-query skips liveness accounting",
      lambda s, i: (re.sub(r"(stock fn_requery_takesshots\(\).*?)\n\s*fn_note_query_sent\(id\)", r"\1", s,
