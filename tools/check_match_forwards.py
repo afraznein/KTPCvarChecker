@@ -23,6 +23,10 @@
   * fn_netsnap_note compares the truncated copy it stores, never the full answer
     (v7.49): a value longer than the slot never equals its copy and logged a
     "change" on every poll.
+  * The engine files a disconnect under the last flush's label (v7.51). So
+    ktp_match_start relabels to the live half right after the prelive flush, and
+    every closing flush (ktp_half_end, and the gated ones in ktp_match_end and
+    ktp_match_aborted) is followed by `ktp_net_label - -`.
   * gs_enforcing_cvar stays gone. It was set one frame after the response it was
     meant to skip, so it only ever swallowed another plugin's query response.
 
@@ -59,6 +63,14 @@ def public_sig(src: str, name: str) -> str | None:
     return norm(m.group(1)) if m else None
 
 
+CLEAR_LABEL = 'server_cmd("ktp_net_label - -")'
+
+
+def label_cleared_after(body: str, flush: str) -> bool:
+    f = body.find(flush)
+    return f >= 0 and body.find(CLEAR_LABEL, f) > f
+
+
 def live_half_gate(src: str, name: str) -> list[str]:
     out = []
     body = body_of(src, name)
@@ -73,6 +85,8 @@ def live_half_gate(src: str, name: str) -> list[str]:
     inner = guard.group(1)
     if not re.search(r'server_cmd\("ktp_net_flush %s %d",\s*matchId,\s*gi_netHalf\)', inner):
         out.append(f"{name} sends no final flush for the live half")
+    if not label_cleared_after(inner, "ktp_net_flush"):
+        out.append(f"{name} leaves the engine label on the closed half")
     if not re.search(r"gb_netHalfLive\s*=\s*false", body):
         out.append(f"{name} does not clear gb_netHalfLive")
     if "ktp_net_flush" in body.replace(guard.group(0), ""):
@@ -134,7 +148,16 @@ def problems(src: str, inc: str) -> list[str]:
         if need not in rq:
             out.append(f"fn_requery_takesshots lacks {need}")
 
+    prelive = start.find('server_cmd("ktp_net_flush %s prelive", matchId)')
+    relabel = start.find('server_cmd("ktp_net_label %s %d", matchId, half)')
+    if relabel < 0:
+        out.append("ktp_match_start does not relabel to the live half")
+    elif prelive < 0 or relabel < prelive:
+        out.append("ktp_match_start relabels before the prelive flush")
+
     he = body_of(src, "ktp_half_end")
+    if not label_cleared_after(he, "ktp_net_flush"):
+        out.append("ktp_half_end leaves the engine label on the closed half")
     reset = he.find("gi_netHalf = 0")
     if reset < 0:
         out.append("ktp_half_end leaves the half set through halftime")
@@ -224,6 +247,19 @@ MUTATIONS = [
                              '\tgi_netHalf = 0\n\tfn_netsnap_boundary("half_end")'), i)),
     ("snapshot compares the full answer",
      lambda s, i: (s.replace("equal(gs_netSnap[id][k], v)", "equal(gs_netSnap[id][k], s_VALUE)"), i)),
+    ("go-live keeps the prelive label",
+     lambda s, i: (in_fn(s, "ktp_match_start", '\tserver_cmd("ktp_net_label %s %d", matchId, half)\n', ""), i)),
+    ("go-live relabels before the prelive flush",
+     lambda s, i: (in_fn(s, "ktp_match_start", '\tserver_cmd("ktp_net_flush %s prelive", matchId)\n', "")
+                   .replace('\tserver_cmd("ktp_net_label %s %d", matchId, half)\n',
+                            '\tserver_cmd("ktp_net_label %s %d", matchId, half)\n'
+                            '\tserver_cmd("ktp_net_flush %s prelive", matchId)\n', 1), i)),
+    ("half end leaves the label on",
+     lambda s, i: (in_fn(s, "ktp_half_end", '\tserver_cmd("ktp_net_label - -")\n', ""), i)),
+    ("match end leaves the label on",
+     lambda s, i: (in_fn(s, "ktp_match_end", '\t\tserver_cmd("ktp_net_label - -")\n', ""), i)),
+    ("aborted leaves the label on",
+     lambda s, i: (in_fn(s, "ktp_match_aborted", '\t\tserver_cmd("ktp_net_label - -")\n', ""), i)),
     ("dead guard restored",
      lambda s, i: (s.replace("new bool:gb_queryJustHandled", "new gs_enforcing_cvar[33][32]\nnew bool:gb_queryJustHandled"), i)),
 ]
