@@ -2,10 +2,12 @@
  *   Title:    KTP Cvar Settings (fcos)
  *   Author:   Nein_
  *
- *   Current Version:   7.50
- *   Release Date:      2026-12-05
+ *   Current Version:   7.51
+ *   Release Date:      2026-12-06
  *
  *   Changelog:
+ *   7.51 2026-12-06 - ktp_net_label after the go-live flush and each closing flush, so a drop in the
+ *                     first 10 s of a half is not filed as prelive, nor one just after it under the half.
  *   7.50 2026-12-05 - ktp_match_end flushes the net slice only while a half is live, as ktp_match_aborted
  *                     does; a match finalized on the next map no longer files the level change under
  *                     the dead half. Both gate on a live-half flag, not on the flush task existing.
@@ -329,7 +331,7 @@
 // ============================================================================
 
 #define PLUGIN_NAME    "KTP Cvar Checker"
-#define PLUGIN_VERSION "7.50"
+#define PLUGIN_VERSION "7.51"
 #define PLUGIN_AUTHOR  "Nein_"
 new const gs_year     = 2026;
 
@@ -1524,6 +1526,9 @@ public ktp_match_start(const matchId[], const map[], MatchType:matchType, half) 
 	// Closes whatever the engine accumulated before live -- warmup, or the
 	// previous half's tail -- under its own label, so the half starts clean.
 	server_cmd("ktp_net_flush %s prelive", matchId)
+	// The engine files a disconnect under the last flush's label; without this the first
+	// 10 s of the half read as prelive. An engine without the command ignores it.
+	server_cmd("ktp_net_label %s %d", matchId, half)
 	fn_netsnap_boundary("start")
 	// Minute slices for the live half. The half-end flush closes the last partial minute.
 	// A map change drops the task with the plugin, and the next half's start re-arms it.
@@ -1560,6 +1565,7 @@ public ktp_half_end(const matchId[], const map[], MatchType:matchType, half, tea
 	remove_task(TASK_NETFLUSH_MINUTE)
 	gb_netHalfLive = false
 	server_cmd("ktp_net_flush %s %d", matchId, half)
+	server_cmd("ktp_net_label - -")
 	fn_netsnap_boundary("half_end")
 	// Halftime is not half 1; snapshot lines until the next start carry half=0.
 	gi_netHalf = 0
@@ -1572,6 +1578,7 @@ public ktp_match_end(const matchId[], const map[], MatchType:matchType, team1Sco
 	if (gb_netHalfLive) {
 		gb_netHalfLive = false
 		server_cmd("ktp_net_flush %s %d", matchId, gi_netHalf)
+		server_cmd("ktp_net_label - -")
 	}
 	fn_netsnap_boundary("match_end")
 	gs_netMatchId[0] = 0
@@ -1586,6 +1593,7 @@ public ktp_match_aborted(const matchId[], const map[], MatchType:matchType, cons
 	if (gb_netHalfLive) {
 		gb_netHalfLive = false
 		server_cmd("ktp_net_flush %s %d", matchId, gi_netHalf)
+		server_cmd("ktp_net_label - -")
 	}
 	fn_netsnap_boundary("aborted")
 	gs_netMatchId[0] = 0

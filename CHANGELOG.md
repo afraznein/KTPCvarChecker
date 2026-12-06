@@ -12,6 +12,19 @@ All notable changes to KTP Cvar Checker will be documented in this file.
   distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
   `%s`, matching the bound string 7.38 passes. Live md5 `9bde50a64dba40c92eaf58134cca6616`.
 
+## 7.51
+
+**The engine's net-slice label follows the half, not the last flush.** The engine files a
+disconnect's `net_client` slice under the label of the last `ktp_net_flush`. At go-live that was the
+`prelive` flush, and the first numbered flush comes 10 s later, so a drop in the first 10 s of a
+half was filed as `half=prelive`. After a half's closing flush the label stayed on that half for its
+15 s freshness window, so players leaving right after the match got post-match slices filed under
+the finished half. The plugin now sends `ktp_net_label <match> <half>` right after the `prelive`
+flush and `ktp_net_label - -` after every closing flush (`ktp_half_end`, and the gated flushes in
+`ktp_match_end` and `ktp_match_aborted`). Needs a KTP-ReHLDS engine with `ktp_net_label`; an older
+engine ignores the unknown command silently (`sv_echo_unknown_cmd` is 0), so the plugin behaves as
+7.50 there. `tools/check_match_forwards.py` holds the order.
+
 ## 7.50
 
 **`ktp_match_end` flushes the net slice only while a half is live.** KTPMatchHandler also fires
