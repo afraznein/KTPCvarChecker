@@ -4,6 +4,11 @@ All notable changes to KTP Cvar Checker will be documented in this file.
 
 ## Unreleased
 
+- **`compile.sh` builds in a private temp dir** (`mktemp -d`, removed on exit) instead of the fixed
+  `/tmp/ktpbuild`, so two builds at once no longer take each other's files.
+  `tools/test_compile_tempdir.py` runs two together in Source Invariants.
+- README names the licence the `LICENSE` file holds, GPL v3. The old second "Unreleased" heading below
+  is now under 7.32, the version it shipped in.
 - **`compile.sh` now refuses to build when the sibling KTPMatchHandler checkout's `ktp_matchhandler.inc` differs from the vendored copy** (it used to warn and build with the sibling's). A sibling on a stale branch could build the fleet artifact against old forward signatures while CI stayed green on the vendored copy. `KTP_ALLOW_MH_INC_DRIFT=1` builds anyway. A new Source Invariants job fetches the include from KTPMatchHandler `main` and fails when the vendored copy differs, so a refresh is owed the moment the upstream copy moves.
 - Refreshed the vendored include again from KTPMatchHandler `main` (`fc50279`): comment-only, it names the new `abandoned_regulation` abort reason. Signatures are unchanged, so the built plugin is unaffected.
 - Refreshed the vendored `include/ktp_matchhandler.inc` from KTPMatchHandler `main`. Comment-only (the `abandoned_ot` reason and the "2nd half abandoned" wording); forward signatures are unchanged, so the built plugin is unaffected.
@@ -303,42 +308,6 @@ left in place because it explains why the value sat where it did.
 **Nobody is corrected by this today.** `cl_bob` corrections recorded across the fleet: zero, ever;
 the published default is 0.005, well under both bounds. The change closes the gap between the
 enforced ceiling and the published one rather than altering anyone's play.
-
-## [Unreleased]
-
-### Removed — stale tracked plugin binary
-
-`ktp_cvar.amxx` sat in the repo root at **7.7**, last touched 2025-12-21, while
-source is 7.31 — twenty-four versions behind. Installation step 2 said "Copy
-`ktp_cvar.amxx`", which resolves to that stale root binary whenever step 1's
-compile is skipped or fails.
-
-Build output belongs in the gitignored `compiled/` dir. Removed; installation now
-uses `compile.sh` (matching the rest of the stack, replacing a raw `amxxpc`
-invocation) and deploys `compiled/ktp_cvar.amxx`. A `/*.amxx` rule prevents
-recurrence.
-
-### Documentation
-
-README corrections, all verified against `ktp_cvar.sma`. The monitored set was
-re-checked item-by-item: 37 total, 15 priority + 22 standard, and the two lists
-are exact complements — the 7.30 `cl_mousegrab` removal and its index shifts are
-correctly reflected everywhere.
-
-- The 22 standard cvars are now spelled out instead of deferred to "see source
-  for full list". The priority list was already enumerated, so a player asking
-  "what do you enforce?" had to read the source for half the answer.
-- Added the `ktp_cvar_silent_tier_secs` row (default `90.0`, `0` disables). It
-  was registered and consumed but named nowhere in the README, so the per-tier
-  tripwire could not be tuned or disabled from the docs.
-- Documented that `<configsdir>/ktp_cvar.cfg` is `exec`'d at plugin init — an
-  operator-owned file that silently sources server cvars had no doc pointer.
-- Installation now includes the language file. `compile.sh` stages only the
-  plugin, so a clean install per the old steps printed raw `%L` keys.
-- Requirements name `ktp_discord.inc` / `ktp_version_reporter.inc`; both live in
-  the KTPAMXX include tree, not this repo.
-- `/cvar` is registered for `say_team` too. Dropped "parallel" — the sweep chains
-  one query per tick by design (the engine handles ~1 cvar callback per frame).
 
 ## [7.38] - 2026-09-08
 
@@ -844,6 +813,39 @@ No enforced value, range, or tier changed. The monitored set is still 37, still
   (~22s) instead of priority (~4.5s), and the priority rotation spends one of its
   15 slots querying a name no client has.
 
+### Removed — stale tracked plugin binary
+
+`ktp_cvar.amxx` sat in the repo root at **7.7**, last touched 2025-12-21, while
+source is 7.31 — twenty-four versions behind. Installation step 2 said "Copy
+`ktp_cvar.amxx`", which resolves to that stale root binary whenever step 1's
+compile is skipped or fails.
+
+Build output belongs in the gitignored `compiled/` dir. Removed; installation now
+uses `compile.sh` (matching the rest of the stack, replacing a raw `amxxpc`
+invocation) and deploys `compiled/ktp_cvar.amxx`. A `/*.amxx` rule prevents
+recurrence.
+
+### Documentation
+
+README corrections, all verified against `ktp_cvar.sma`. The monitored set was
+re-checked item-by-item: 37 total, 15 priority + 22 standard, and the two lists
+are exact complements — the 7.30 `cl_mousegrab` removal and its index shifts are
+correctly reflected everywhere.
+
+- The 22 standard cvars are now spelled out instead of deferred to "see source
+  for full list". The priority list was already enumerated, so a player asking
+  "what do you enforce?" had to read the source for half the answer.
+- Added the `ktp_cvar_silent_tier_secs` row (default `90.0`, `0` disables). It
+  was registered and consumed but named nowhere in the README, so the per-tier
+  tripwire could not be tuned or disabled from the docs.
+- Documented that `<configsdir>/ktp_cvar.cfg` is `exec`'d at plugin init — an
+  operator-owned file that silently sources server cvars had no doc pointer.
+- Installation now includes the language file. `compile.sh` stages only the
+  plugin, so a clean install per the old steps printed raw `%L` keys.
+- Requirements name `ktp_discord.inc` / `ktp_version_reporter.inc`; both live in
+  the KTPAMXX include tree, not this repo.
+- `/cvar` is registered for `say_team` too. Dropped "parallel" — the sweep chains
+  one query per tick by design (the engine handles ~1 cvar callback per frame).
 
 ## [7.31] - 2026-07-18
 
