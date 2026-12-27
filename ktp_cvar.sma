@@ -6,8 +6,9 @@
  *   Release Date:      2026-12-27
  *
  *   Changelog:
- *   7.52 2026-12-27 - Exact rules compare exactly. An answer that is not a plain decimal is logged and
- *                     posted as the client sent it. The startup line names the author again.
+ *   7.52 2026-12-27 - Exact rules compare exactly. An answer that is not a plain decimal is logged as the
+ *                     client sent it, and chat and the embed show that text for it and for every
+ *                     exact rule. The startup line names the author again.
  *   7.51 2026-12-06 - ktp_net_label after the go-live flush and each closing flush, so a drop in the
  *                     first 10 s of a half is not filed as prelive, nor one just after it under the half.
  *   7.50 2026-12-05 - ktp_match_end flushes the net slice only while a half is live, as ktp_match_aborted
@@ -356,6 +357,9 @@ new const CVAR_ABSENT_REPLY[] = "Bad CVAR request";
 // Room for a refused answer in the log and embed: past CLIENT_VALUE_MAX_LEN, so a
 // too-long one still reads as too long after the cut.
 #define RAW_ANSWER_LEN 40
+// Shorter in the public line, which with the longest name and cvar must stay inside
+// the 127 bytes a client shows of one message.
+#define CHAT_ANSWER_LEN 24
 
 // Array size constants
 #define TOTAL_CVARS 32
@@ -380,6 +384,7 @@ new const CVAR_ABSENT_REPLY[] = "Bad CVAR request";
 #define DISCORD_DELAY 5.0          // Delay to batch violations before sending Discord
 #define MAX_CVAR_VIOLATIONS 32     // Max unique cvars to buffer per player
 #define MAX_CVAR_NAME_LEN 32       // Max cvar name length
+#define EMBED_ROW_ROOM 128         // Kept free in the embed: one more row and the "and N more" line
 #define TASK_DISCORD_SEND 4000     // Task ID offset for Discord send timer
 
 // ============================================================================
@@ -428,8 +433,8 @@ new bool:gb_hasViolations[MAX_PLAYERS + 1]  // Dirty flag: skip enforcement rese
 new g_deferPending[MAX_PLAYERS + 1]        // bits 0-31: cvar indices needing enforcement
 new g_deferPendingHi[MAX_PLAYERS + 1]      // indices from 32 up; unused until the table outgrows one cell
 new Float:g_deferValue[MAX_PLAYERS + 1][TOTAL_CVARS]     // player's bad value per cvar
-// The refused answer as text, empty for a readable value. Written on every defer and
-// read only while its pending bit is set, so it needs no clear of its own.
+// The answer as text for an exact rule or a refused answer, empty for a range value.
+// Written on every defer and read only while its pending bit is set, so it needs no clear.
 new g_deferRaw[MAX_PLAYERS + 1][TOTAL_CVARS][RAW_ANSWER_LEN]
 // Which bound a range cvar crossed, bit (cvar_index - MIN_MAX_CVAR_START): set
 // means the ceiling (correction is gs_altvalues[]), clear means the floor
@@ -1873,7 +1878,8 @@ stock fn_reject_client_value(id, cvar_index, const s_VALUE[]) {
 	defer_enforcement(id, cvar_index, 0.0, cvar_index >= MIN_MAX_CVAR_START, raw)
 }
 
-// The client's text, safe to put between quotes in the log and in an embed code span.
+// The client's text, safe between quotes in the log, in an embed code span, and in chat,
+// where the client reads the whole message as a format string.
 stock fn_printable_answer(const s[], out[], maxlen) {
 	if (s[0] == EOS) {
 		copy(out, maxlen, "(empty)")
@@ -1881,8 +1887,8 @@ stock fn_printable_answer(const s[], out[], maxlen) {
 	}
 	new i = 0
 	for (; i < maxlen && s[i] != EOS; i++) {
-		// 34, 92 and 96: double quote, backslash, backtick
-		if (s[i] < ' ' || s[i] > '~' || s[i] == 34 || s[i] == 92 || s[i] == 96)
+		// 34, 37, 92 and 96: double quote, percent, backslash, backtick
+		if (s[i] < ' ' || s[i] > '~' || s[i] == 34 || s[i] == 37 || s[i] == 92 || s[i] == 96)
 			out[i] = '?'
 		else
 			out[i] = s[i]
@@ -1910,7 +1916,10 @@ public fn_checkvalues(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 	}
 
 	if (isInvalid) {
-		defer_enforcement(id, cvar_index, valueFromPlayer, false)
+		// As text: a value close to the rule would print rounded, as if it were equal.
+		new raw[RAW_ANSWER_LEN]
+		fn_printable_answer(s_VALUE, raw, charsmax(raw))
+		defer_enforcement(id, cvar_index, valueFromPlayer, false, raw)
 	} else {
 		// Cvar is valid - reset enforcement tracking for this cvar
 		fn_reset_enforce_tracking(id, cvar_index)
@@ -2069,8 +2078,15 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 		return PLUGIN_CONTINUE
 	}
 
-	// The lines below can only show a refused answer as 0. Quiet once blocked, as they are.
-	if (raw[0] != EOS && !gb_filterstuff_warned[id][cvar_index]) {
+	new current[RAW_ANSWER_LEN]
+	if (raw[0] != EOS)
+		copy(current, charsmax(current), raw)
+	else
+		formatex(current, charsmax(current), "%.6f", valueFromPlayer)
+
+	// The log lines below can only show a refused answer as 0. Quiet once blocked, as they are.
+	new Float:readable
+	if (raw[0] != EOS && !fn_client_value(raw, readable) && !gb_filterstuff_warned[id][cvar_index]) {
 		log_amx("[%s] event=CVAR_ANSWER_REJECTED sid=%s name=%s ip=%s cvar=%s raw=^"%s^"",
 			PLUGIN_NAME, gs_logauthid, gs_logname, gs_logip, s_CVARNAME, raw)
 	}
@@ -2114,7 +2130,7 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 			client_print(id, print_chat, "")
 			client_print(id, print_chat, "[KTP] ========== CVAR ENFORCEMENT BLOCKED ==========")
 			client_print(id, print_chat, "[KTP] You need to set cl_filterstuffcmd to 0")
-			client_print(id, print_chat, "[KTP] You are in violation of: %s (current: %.6f, required: %s)", s_CVARNAME, valueFromPlayer, required)
+			client_print(id, print_chat, "[KTP] You are in violation of: %s (current: %s, required: %s)", s_CVARNAME, current, required)
 			// Once blocked this plugin stops re-sending, so cl_filterstuffcmd 0 alone
 			// leaves the value wrong: the player has to type the cvar as well.
 			client_print(id, print_chat, "[KTP] In console type: cl_filterstuffcmd 0; %s %s", s_CVARNAME, required)
@@ -2129,7 +2145,7 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 			client_print(id, print_console, "This is typically caused by cl_filterstuffcmd 1")
 			client_print(id, print_console, "")
 			client_print(id, print_console, "VIOLATION: %s", s_CVARNAME)
-			client_print(id, print_console, "  Your value:    %.6f", valueFromPlayer)
+			client_print(id, print_console, "  Your value:    %s", current)
 			client_print(id, print_console, "  Required:      %s", required)
 			client_print(id, print_console, "")
 			client_print(id, print_console, "TO FIX: Type in console:")
@@ -2158,7 +2174,12 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 	log_amx("%L", LANG_SERVER, "FCOS_LANG_LOG_ENTRY", gs_logauthid, gs_logname, gs_logip, s_CVARNAME, valueFromPlayer, required)
 
 	// Announce to all players (integer format for the player's value on large cvars like rate/cmdrate)
-	if (gf_calvalues[cvar_index] >= 100.0)
+	if (raw[0] != EOS) {
+		new shown[CHAT_ANSWER_LEN]
+		fn_printable_answer(raw, shown, charsmax(shown))
+		client_print(0, print_chat, "[%s] %s had invalid %s (%s) - corrected to %s", PLUGIN_NAME, gs_logname, s_CVARNAME, shown, required)
+	}
+	else if (gf_calvalues[cvar_index] >= 100.0)
 		client_print(0, print_chat, "[%s] %s had invalid %s (%d) - corrected to %s", PLUGIN_NAME, gs_logname, s_CVARNAME, floatround(valueFromPlayer, floatround_floor), required)
 	else
 		client_print(0, print_chat, "[%s] %s had invalid %s (%.3f) - corrected to %s", PLUGIN_NAME, gs_logname, s_CVARNAME, valueFromPlayer, required)
@@ -2273,37 +2294,23 @@ flush_discord_violations(id) {
 
 	// Add cvar list (integer format for the player's value on large cvars like rate/cmdrate;
 	// the corrected side is the table string and needs no formatting)
-	for (new i = 0; i < g_discordViolationCount[id] && pos < charsmax(description) - 100; i++) {
-		new bool:isLarge = (floatstr(g_discordCvarCorrected[id][i]) >= 100.0)
-		if (g_discordCvarRaw[id][i][0] != EOS) {
-			pos += formatex(description[pos], charsmax(description) - pos,
-				"• **%s** (x%d): `%s` → %s^n",
-				g_discordCvarNames[id][i], g_discordCvarCounts[id][i],
-				g_discordCvarRaw[id][i], g_discordCvarCorrected[id][i])
-		} else if (g_discordCvarCounts[id][i] > 1) {
-			if (isLarge)
-				pos += formatex(description[pos], charsmax(description) - pos,
-					"• **%s** (x%d): %d → %s^n",
-					g_discordCvarNames[id][i], g_discordCvarCounts[id][i],
-					floatround(g_discordCvarValues[id][i], floatround_floor), g_discordCvarCorrected[id][i])
-			else
-				pos += formatex(description[pos], charsmax(description) - pos,
-					"• **%s** (x%d): %.3f → %s^n",
-					g_discordCvarNames[id][i], g_discordCvarCounts[id][i],
-					g_discordCvarValues[id][i], g_discordCvarCorrected[id][i])
-		} else {
-			if (isLarge)
-				pos += formatex(description[pos], charsmax(description) - pos,
-					"• **%s**: %d → %s^n",
-					g_discordCvarNames[id][i],
-					floatround(g_discordCvarValues[id][i], floatround_floor), g_discordCvarCorrected[id][i])
-			else
-				pos += formatex(description[pos], charsmax(description) - pos,
-					"• **%s**: %.3f → %s^n",
-					g_discordCvarNames[id][i],
-					g_discordCvarValues[id][i], g_discordCvarCorrected[id][i])
-		}
+	new i = 0
+	for (; i < g_discordViolationCount[id] && pos < charsmax(description) - EMBED_ROW_ROOM; i++) {
+		new shown[RAW_ANSWER_LEN + 2], times[12]
+		if (g_discordCvarRaw[id][i][0] != EOS)
+			formatex(shown, charsmax(shown), "`%s`", g_discordCvarRaw[id][i])
+		else if (floatstr(g_discordCvarCorrected[id][i]) >= 100.0)
+			formatex(shown, charsmax(shown), "%d", floatround(g_discordCvarValues[id][i], floatround_floor))
+		else
+			formatex(shown, charsmax(shown), "%.3f", g_discordCvarValues[id][i])
+		if (g_discordCvarCounts[id][i] > 1)
+			formatex(times, charsmax(times), " (x%d)", g_discordCvarCounts[id][i])
+
+		pos += formatex(description[pos], charsmax(description) - pos, "• **%s**%s: %s → %s^n",
+			g_discordCvarNames[id][i], times, shown, g_discordCvarCorrected[id][i])
 	}
+	if (i < g_discordViolationCount[id])
+		formatex(description[pos], charsmax(description) - pos, "and %d more", g_discordViolationCount[id] - i)
 
 	// Send to audit channel
 	ktp_discord_send_embed_audit("<:KTP:1002382703020212245> CVAR Violations", description, KTP_DISCORD_COLOR_ORANGE)

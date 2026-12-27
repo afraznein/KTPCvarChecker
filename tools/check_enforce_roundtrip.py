@@ -241,7 +241,7 @@ def part1(src: str) -> dict:
     check(re.search(r">\s*altFloatValue\s*\)\s*\{[^}]*defer_enforcement\([^)]*,\s*true\s*\)", alt)
           is not None, "ceiling branch", "fn_checkaltallowed's `> ceiling` branch does not defer with ceiling=true")
     exact = body_of(src, "fn_checkvalues", required=True)
-    check(re.search(r"defer_enforcement\([^)]*,\s*false\s*\)", exact) is not None,
+    check(re.search(r"defer_enforcement\([^)]*,\s*false\s*(?:,\s*raw\s*)?\)", exact) is not None,
           "exact branch", "fn_checkvalues does not defer with ceiling=false")
     # ... and the flag must actually reach the write-back, not just be stored.
     task = body_of(src, "task_deferred_enforce", required=True)

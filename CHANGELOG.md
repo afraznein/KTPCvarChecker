@@ -20,11 +20,18 @@ parses to the same float, and so does every other way a client writes the value 
 `0.022000` for `0.022`, trailing zeros, a missing leading zero. `tools/check_client_value.py` runs the
 plugin's own condition over all of those for each exact rule.
 
-**An answer that is not a plain decimal is recorded as the client sent it.** The correction line and the
-embed could only show it as `0.000`. The log now carries `event=CVAR_ANSWER_REJECTED ... cvar=<name>
-raw="<answer>"` with each correction and once when the cvar goes blocked, and the embed shows the same
-text in place of the number. Control and non-ASCII characters, double quotes, backslashes and backticks
-are replaced with `?`, an empty answer reads `(empty)`, and one over 39 characters is cut with `...`.
+**An answer that is not a plain decimal is logged as the client sent it.** The correction line can only
+show it as `0.000000`, so the log also carries `event=CVAR_ANSWER_REJECTED ... cvar=<name>
+raw="<answer>"` with each correction and once when the cvar goes blocked. The correction line itself is
+unchanged.
+
+**Chat, the blocked notice and the embed show the client's own text** for such an answer and for every
+exact rule, where a rounded number could read the same as the required one. Range rules still show the
+number. Control and non-ASCII characters, double quotes, percent signs, backslashes and backticks are
+replaced with `?`, an empty answer reads `(empty)`, and one over 39 characters (23 in the public line, to
+fit what a client shows) is cut with `...`.
+
+**A long embed list says what it left out.** When the rows do not all fit, the last line is `and N more`.
 
 **The startup line names the author again.** The call passed four values to a dictionary line that takes
 three, so the author slot printed garbage. The dictionary file is unchanged: it must stay the fleet's copy
