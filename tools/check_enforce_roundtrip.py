@@ -352,11 +352,10 @@ def emit(bound: str, mech: dict, bits: int, pitch: bool = False) -> str:
     return bound
 
 
-def satisfies(kind: str, emitted: str, bound: str, eps: float) -> bool:
+def satisfies(kind: str, emitted: str, bound: str) -> bool:
     v, b = f32(emitted), f32(bound)
-    if kind == "exact":
-        diff = f32(repr(abs(v - b)))
-        return diff <= eps or emitted == bound
+    if kind == "exact":  # fn_checkvalues; check_client_value.py runs its condition
+        return v == b or emitted == bound
     if kind == "floor":
         return not (v < b)
     return not (v > b)  # ceiling
@@ -389,9 +388,6 @@ def part2(src: str, mech: dict) -> None:
     check(len(names) == len(cal), "table lengths", f"gs_cvars {len(names)} vs gs_calvalues {len(cal)}")
     check(len(alt) == len(names) - start, "table lengths",
           f"gs_altvalues {len(alt)} vs range cvars {len(names) - start}")
-    eps_m = re.search(r"FLOAT_PRECISION\s*=\s*([0-9.eE+-]+)", src)
-    check(eps_m is not None, "FLOAT_PRECISION", "not found")
-    eps = f32(eps_m.group(1)) if eps_m else 0.0
     pitch_i = int(define(src, "M_PITCH_INDEX"))
     inv = re.search(r'inverse_p\[\]\s*=\s*"([^"]+)"', src)
     check(inv is not None, "inverse_p", "not found")
@@ -412,7 +408,7 @@ def part2(src: str, mech: dict) -> None:
             out[fpu] = emit(bound.lstrip("-"), mech, bits, pitch=(name == names[pitch_i]))
             if bound.startswith("-"):
                 out[fpu] = "-" + out[fpu]
-            ok[fpu] = satisfies(kind, out[fpu], bound, eps)
+            ok[fpu] = satisfies(kind, out[fpu], bound)
         verdict = classify(kind, bound, ok["double"], ok["x87"], mech,
                            pitch=(name == names[pitch_i]))
         print(f"{name:18} {kind:8} {bound:>8} {f32(bound):>14.10g} {out['double']:>12} "

@@ -2,10 +2,12 @@
  *   Title:    KTP Cvar Settings (fcos)
  *   Author:   Nein_
  *
- *   Current Version:   7.51
- *   Release Date:      2026-12-06
+ *   Current Version:   7.52
+ *   Release Date:      2026-12-27
  *
  *   Changelog:
+ *   7.52 2026-12-27 - Exact rules compare exactly. An answer that is not a plain decimal is logged and
+ *                     posted as the client sent it. The startup line names the author again.
  *   7.51 2026-12-06 - ktp_net_label after the go-live flush and each closing flush, so a drop in the
  *                     first 10 s of a half is not filed as prelive, nor one just after it under the half.
  *   7.50 2026-12-05 - ktp_match_end flushes the net slice only while a half is live, as ktp_match_aborted
@@ -331,9 +333,8 @@
 // ============================================================================
 
 #define PLUGIN_NAME    "KTP Cvar Checker"
-#define PLUGIN_VERSION "7.51"
+#define PLUGIN_VERSION "7.52"
 #define PLUGIN_AUTHOR  "Nein_"
-new const gs_year     = 2026;
 
 // ============================================================================
 // CONSTANTS & DEFINES
@@ -346,15 +347,15 @@ new const gs_FILETYPE[] = ".cfg";
 // Special cvar values
 new const inverse_p[] = "-0.022";
 
-// Precision constant for float comparisons
-new const Float: FLOAT_PRECISION = 0.00005;
-
 // Longest client value judged at all. Core floatstr() returns 0.0 for 60+
 // characters, which would pass every "must be 0" rule.
 #define CLIENT_VALUE_MAX_LEN 32
 // A client's answer for a cvar it does not register. It parses to 0.0 as it always
 // has; treating it as malformed would correct every client on every poll.
 new const CVAR_ABSENT_REPLY[] = "Bad CVAR request";
+// Room for a refused answer in the log and embed: past CLIENT_VALUE_MAX_LEN, so a
+// too-long one still reads as too long after the cut.
+#define RAW_ANSWER_LEN 40
 
 // Array size constants
 #define TOTAL_CVARS 32
@@ -425,8 +426,11 @@ new bool:gb_hasViolations[MAX_PLAYERS + 1]  // Dirty flag: skip enforcement rese
 // a respawn wave is ~8 s, so a complaint typed after respawning names the slice before it.
 #define NETFLUSH_MINUTE_SECS 10.0
 new g_deferPending[MAX_PLAYERS + 1]        // bits 0-31: cvar indices needing enforcement
-new g_deferPendingHi[MAX_PLAYERS + 1]      // cvar indices from 32 up
+new g_deferPendingHi[MAX_PLAYERS + 1]      // indices from 32 up; unused until the table outgrows one cell
 new Float:g_deferValue[MAX_PLAYERS + 1][TOTAL_CVARS]     // player's bad value per cvar
+// The refused answer as text, empty for a readable value. Written on every defer and
+// read only while its pending bit is set, so it needs no clear of its own.
+new g_deferRaw[MAX_PLAYERS + 1][TOTAL_CVARS][RAW_ANSWER_LEN]
 // Which bound a range cvar crossed, bit (cvar_index - MIN_MAX_CVAR_START): set
 // means the ceiling (correction is gs_altvalues[]), clear means the floor
 // (gs_calvalues[]). The correction is resolved to the bound's own STRING at
@@ -459,6 +463,7 @@ new g_discordPlayerAuthid[MAX_PLAYERS + 1][DISCORD_AUTHID_LEN]
 new g_discordPlayerIp[MAX_PLAYERS + 1][DISCORD_IP_LEN]
 new g_discordCvarNames[MAX_PLAYERS + 1][MAX_CVAR_VIOLATIONS][MAX_CVAR_NAME_LEN]
 new Float:g_discordCvarValues[MAX_PLAYERS + 1][MAX_CVAR_VIOLATIONS]      // Player's bad value
+new g_discordCvarRaw[MAX_PLAYERS + 1][MAX_CVAR_VIOLATIONS][RAW_ANSWER_LEN]  // Shown instead of the value when not empty
 #define CORRECTION_LEN 16   // longest table string is "100000"; "-0.022" for m_pitch
 new g_discordCvarCorrected[MAX_PLAYERS + 1][MAX_CVAR_VIOLATIONS][CORRECTION_LEN]  // Corrected-to value, the bound's own string
 
@@ -876,7 +881,7 @@ public fn_init_float_arrays() {
 }
 
 public fn_servermessage() {
-	server_print("%L", LANG_SERVER, "FCOS_LANG_INFO_STARTUP", PLUGIN_NAME, PLUGIN_VERSION, gs_year, PLUGIN_AUTHOR)
+	server_print("%L", LANG_SERVER, "FCOS_LANG_INFO_STARTUP", PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_AUTHOR)
 	server_print("%L", LANG_SERVER, "FCOS_LANG_SERVER_MSG1")
 	if (file_exists(gs_fcosconfigfile))
 		server_print("%L", LANG_SERVER, "FCOS_LANG_SERVER_MSG2")
@@ -926,7 +931,7 @@ public client_cvar_changed(id, const cvar[], const value[]) {
 		fn_note_tier_response(id, ci)
 		new Float:valueFromPlayer
 		if (!fn_client_value(value, valueFromPlayer)) {
-			fn_reject_client_value(id, ci)
+			fn_reject_client_value(id, ci, value)
 			return PLUGIN_CONTINUE
 		}
 
@@ -1163,7 +1168,7 @@ public fn_querycvar(id, const s_CVARNAME[], const s_VALUE[]) {
 
 	new Float:valueFromPlayer
 	if (!fn_client_value(s_VALUE, valueFromPlayer)) {
-		fn_reject_client_value(id, cvar_index)
+		fn_reject_client_value(id, cvar_index, s_VALUE)
 		return
 	}
 
@@ -1862,22 +1867,44 @@ stock bool:fn_client_value(const s[], &Float:v) {
 
 // An unreadable value is chosen, never inherited, so a range cvar goes to its
 // ceiling: that path blocks after MAX_ENFORCE_ATTEMPTS, ex_interp included.
-stock fn_reject_client_value(id, cvar_index) {
-	defer_enforcement(id, cvar_index, 0.0, cvar_index >= MIN_MAX_CVAR_START)
+stock fn_reject_client_value(id, cvar_index, const s_VALUE[]) {
+	new raw[RAW_ANSWER_LEN]
+	fn_printable_answer(s_VALUE, raw, charsmax(raw))
+	defer_enforcement(id, cvar_index, 0.0, cvar_index >= MIN_MAX_CVAR_START, raw)
 }
 
+// The client's text, safe to put between quotes in the log and in an embed code span.
+stock fn_printable_answer(const s[], out[], maxlen) {
+	if (s[0] == EOS) {
+		copy(out, maxlen, "(empty)")
+		return
+	}
+	new i = 0
+	for (; i < maxlen && s[i] != EOS; i++) {
+		// 34, 92 and 96: double quote, backslash, backtick
+		if (s[i] < ' ' || s[i] > '~' || s[i] == 34 || s[i] == 92 || s[i] == 96)
+			out[i] = '?'
+		else
+			out[i] = s[i]
+	}
+	out[i] = EOS
+	if (s[i] != EOS)
+		copy(out[maxlen - 3], 3, "...")
+}
+
+// Exact, with no tolerance: a correction is the table's own string, and the same string
+// parses to the same float, as do the padded forms a client writes back.
 public fn_checkvalues(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer, Float: calFloatValue, const s_VALUE[], const s_CALVALUE[]) {
 	new bool: isInvalid = false
 
 	if (cvar_index == M_PITCH_INDEX) {
-		if (!(floatabs(valueFromPlayer - calFloatValue) <= FLOAT_PRECISION ||
-			  floatabs(valueFromPlayer + calFloatValue) <= FLOAT_PRECISION ||
+		if (!(valueFromPlayer == calFloatValue || valueFromPlayer == -calFloatValue ||
 			  equal(s_VALUE, inverse_p) || equal(s_VALUE, s_CALVALUE))) {
 			isInvalid = true
 		}
 	}
 	else {
-		if (!(floatabs(valueFromPlayer - calFloatValue) <= FLOAT_PRECISION || equal(s_VALUE, s_CALVALUE))) {
+		if (!(valueFromPlayer == calFloatValue || equal(s_VALUE, s_CALVALUE))) {
 			isInvalid = true
 		}
 	}
@@ -1912,7 +1939,7 @@ public fn_checkaltallowed(id, cvar_index, const s_CVARNAME[], Float: valueFromPl
  * Moves expensive work (get_user_*, log_amx, client_print broadcast) out of the
  * clc_cvarvalue2 opcode handler to prevent 160-185ms server frame freezes.
  */
-stock defer_enforcement(id, cvar_index, Float:valueFromPlayer, bool:ceiling) {
+stock defer_enforcement(id, cvar_index, Float:valueFromPlayer, bool:ceiling, const raw[] = "") {
 	// Set pending bit for this cvar index
 	if (cvar_index < 32)
 		g_deferPending[id] |= (1 << cvar_index)
@@ -1921,6 +1948,7 @@ stock defer_enforcement(id, cvar_index, Float:valueFromPlayer, bool:ceiling) {
 
 	// Store per-cvar data
 	g_deferValue[id][cvar_index] = valueFromPlayer
+	copy(g_deferRaw[id][cvar_index], RAW_ANSWER_LEN - 1, raw)
 	if (cvar_index >= MIN_MAX_CVAR_START) {
 		new bit = 1 << (cvar_index - MIN_MAX_CVAR_START)
 		if (ceiling)
@@ -1952,7 +1980,7 @@ public task_deferred_enforce(taskid) {
 		new bool:ceiling = false
 		if (idx >= MIN_MAX_CVAR_START)
 			ceiling = (g_deferCeiling[id] & (1 << (idx - MIN_MAX_CVAR_START))) != 0
-		fn_enforce_cvar(id, idx, gs_cvars[idx], g_deferValue[id][idx], ceiling)
+		fn_enforce_cvar(id, idx, gs_cvars[idx], g_deferValue[id][idx], g_deferRaw[id][idx], ceiling)
 	}
 
 	g_deferPending[id] = 0
@@ -2004,7 +2032,7 @@ public _native_get_blocked(plugin, params) {
 // ENFORCEMENT & PUNISHMENT
 // ============================================================================
 
-stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer, bool:ceiling) {
+stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer, const raw[], bool:ceiling) {
 	if (gb_StopChecking[id])
 		return PLUGIN_CONTINUE
 
@@ -2039,6 +2067,12 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 	if (gs_logname[0] == 0 || gs_logauthid[0] == 0) {
 		log_amx("[%s] WARNING: Player %d disconnected before logging violation", PLUGIN_NAME, id)
 		return PLUGIN_CONTINUE
+	}
+
+	// The lines below can only show a refused answer as 0. Quiet once blocked, as they are.
+	if (raw[0] != EOS && !gb_filterstuff_warned[id][cvar_index]) {
+		log_amx("[%s] event=CVAR_ANSWER_REJECTED sid=%s name=%s ip=%s cvar=%s raw=^"%s^"",
+			PLUGIN_NAME, gs_logauthid, gs_logname, gs_logip, s_CVARNAME, raw)
 	}
 
 	// ex_interp UNDER its floor is corrected and continues -- it is the one
@@ -2132,7 +2166,7 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
 	// Buffer violation for grouped Discord notification
 	// Gated on ktp_cvar_discord (default 1) and the shared Discord config
 	if (get_pcvar_num(gp_cvar_discord) && ktp_discord_is_enabled()) {
-		buffer_discord_violation(id, s_CVARNAME, valueFromPlayer, required)
+		buffer_discord_violation(id, s_CVARNAME, valueFromPlayer, raw, required)
 	}
 
 	return PLUGIN_CONTINUE
@@ -2147,7 +2181,7 @@ stock fn_enforce_cvar(id, cvar_index, const s_CVARNAME[], Float: valueFromPlayer
  * Groups multiple violations per player into a single embed
  * Tracks repeat violations with count
  */
-stock buffer_discord_violation(id, const cvar_name[], Float:player_value, const corrected_value[]) {
+stock buffer_discord_violation(id, const cvar_name[], Float:player_value, const raw[], const corrected_value[]) {
 	// Slot reused inside the 5s batch window (disconnect + new connect on the
 	// same slot): the buffer still holds the previous occupant's violations under
 	// their authid. Flush that batch under its own identity before starting fresh
@@ -2181,12 +2215,14 @@ stock buffer_discord_violation(id, const cvar_name[], Float:player_value, const 
 		// Existing cvar - increment count and update values
 		g_discordCvarCounts[id][cvar_index]++
 		g_discordCvarValues[id][cvar_index] = player_value
+		copy(g_discordCvarRaw[id][cvar_index], RAW_ANSWER_LEN - 1, raw)
 		copy(g_discordCvarCorrected[id][cvar_index], CORRECTION_LEN - 1, corrected_value)
 	} else if (g_discordViolationCount[id] < MAX_CVAR_VIOLATIONS) {
 		// New cvar - add to buffer
 		new n = g_discordViolationCount[id]
 		copy(g_discordCvarNames[id][n], MAX_CVAR_NAME_LEN - 1, cvar_name)
 		g_discordCvarValues[id][n] = player_value
+		copy(g_discordCvarRaw[id][n], RAW_ANSWER_LEN - 1, raw)
 		copy(g_discordCvarCorrected[id][n], CORRECTION_LEN - 1, corrected_value)
 		g_discordCvarCounts[id][n] = 1
 		g_discordViolationCount[id]++
@@ -2239,7 +2275,12 @@ flush_discord_violations(id) {
 	// the corrected side is the table string and needs no formatting)
 	for (new i = 0; i < g_discordViolationCount[id] && pos < charsmax(description) - 100; i++) {
 		new bool:isLarge = (floatstr(g_discordCvarCorrected[id][i]) >= 100.0)
-		if (g_discordCvarCounts[id][i] > 1) {
+		if (g_discordCvarRaw[id][i][0] != EOS) {
+			pos += formatex(description[pos], charsmax(description) - pos,
+				"• **%s** (x%d): `%s` → %s^n",
+				g_discordCvarNames[id][i], g_discordCvarCounts[id][i],
+				g_discordCvarRaw[id][i], g_discordCvarCorrected[id][i])
+		} else if (g_discordCvarCounts[id][i] > 1) {
 			if (isLarge)
 				pos += formatex(description[pos], charsmax(description) - pos,
 					"• **%s** (x%d): %d → %s^n",
@@ -2278,7 +2319,3 @@ flush_discord_violations(id) {
 // Discord webhook logging now handled by ktp_discord.inc
 // Config loaded from discord.ini via ktp_discord_load_config()
 // Messages sent via ktp_discord_send_embed_audit()
-
-/* AMXX-Studio Notes - DO NOT MODIFY BELOW HERE
- *{\\ rtf1\\ ansi\\ deff0{\\ fonttbl{\\ f0\\ fnil Tahoma;}}\n\\ viewkind4\\ uc1\\ pard\\ lang1033\\ f0\\ fs16 \n\\ par }
- */

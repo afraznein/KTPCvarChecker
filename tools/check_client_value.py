@@ -22,6 +22,13 @@ absent cvar is not corrected every poll). Anything else is a violation.
   Part 2 runs a Python model of that body over the accepted and rejected forms,
   and over every table string (a correction the helper would reject would loop).
 
+  Part 3 runs the conditions of fn_checkvalues, taken from the source, over every
+  exact rule. Each way a client writes the required value back (the table string,
+  the engine's own "%f" and "%d", padded and shortened decimals) must pass, and the
+  nearest value that is not the required one must be corrected.
+
+  A refused answer must reach the log and the embed as printable text.
+
 Mutations at the bottom each break one property and must fail the check.
 
     python3 tools/check_client_value.py [--sma ktp_cvar.sma]
@@ -34,6 +41,7 @@ import argparse
 import hashlib
 import os
 import re
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -70,6 +78,100 @@ def model(s: str, max_len: int) -> bool:
             return False
         i += 1
     return digits > 0
+
+
+def f32(s: str) -> float:
+    """AMXX floatstr() on a value fn_client_value accepts."""
+    return struct.unpack("f", struct.pack("f", float(s)))[0]
+
+
+def step(v: float, up: bool) -> float:
+    """The float32 next to v."""
+    bits = struct.unpack("i", struct.pack("f", v))[0] + (1 if up == (v >= 0) else -1)
+    return struct.unpack("f", struct.pack("i", bits))[0]
+
+
+def written_back(required: str) -> list[str]:
+    """Every way a client writes the required value: typed or corrected (verbatim),
+    Cvar_SetValue ("%d" for a whole number, else "%f"), and equal decimals."""
+    v = f32(required)
+    forms = [required, "%f" % v, "%g" % v]
+    forms.append(required + ("000" if "." in required else ".0"))
+    if v == int(v):
+        forms += ["%d" % v, required + "."]
+    if required.lstrip("-").startswith("0."):
+        forms.append(required.replace("0.", ".", 1))
+    if v == 0:
+        forms += ["-0", "-0.0", "00", "0.000000"]
+    return forms
+
+
+def not_required(required: str, max_len: int) -> list[str]:
+    """The nearest plain decimals that are a different float."""
+    v = f32(required)
+    if v == 0:
+        tiny = "0." + "0" * (max_len - 3) + "1"
+        return [tiny, "-" + tiny.replace("00", "0", 1), "1", "-1"]
+    return ["%.12f" % step(v, True), "%.12f" % step(v, False), "0", "%f" % (v * 2)]
+
+
+def exact_verdict(cond: str, answer: str, required: str, eps: float) -> bool:
+    """fn_checkvalues' own condition, translated and run. True when it corrects."""
+    expr = re.sub(r"!(?!=)", " not ", cond).replace("&&", " and ").replace("||", " or ")
+    return bool(eval(" ".join(expr.split()), {"__builtins__": {}}, {  # noqa: S307
+        "valueFromPlayer": f32(answer), "calFloatValue": f32(required),
+        "s_VALUE": answer, "s_CALVALUE": required, "inverse_p": "-" + required,
+        "equal": lambda a, b: a == b, "floatabs": abs, "FLOAT_PRECISION": eps}))
+
+
+def exact_problems(code: str, max_len: int) -> list[str]:
+    body = body_of(code, "fn_checkvalues")
+    conds = re.findall(r"if\s*\((!.*?)\)\s*\{\s*isInvalid = true", body, re.S)
+    if len(conds) != 2 or "M_PITCH_INDEX" not in body[:body.find(conds[0])]:
+        return ["fn_checkvalues: expected the m_pitch condition, then the general one"]
+    m = re.search(r"FLOAT_PRECISION\s*=\s*([0-9.]+)", code)
+    eps = float(m.group(1)) if m else 0.0
+    start = int(re.search(r"#define\s+MIN_MAX_CVAR_START\s+(\d+)", code).group(1))
+    pitch = int(re.search(r"#define\s+M_PITCH_INDEX\s+(\d+)", code).group(1))
+    out = []
+    names, cal = table(code, "gs_cvars"), table(code, "gs_calvalues")
+    for i in range(start):
+        req, cond = cal[i], conds[0] if i == pitch else conds[1]
+        good, bad = written_back(req), not_required(req, max_len)
+        if i == pitch:
+            good += written_back("-" + req)
+            bad += not_required("-" + req, max_len)
+        for v in good:
+            if not model(v, max_len) or exact_verdict(cond, v, req, eps):
+                out.append(f"{names[i]}: the client's {v!r} is corrected although it is {req}")
+        for v in bad:
+            if not model(v, max_len):
+                out.append(f"CONTROL {names[i]}: {v!r} never reaches the compare")
+            elif not exact_verdict(cond, v, req, eps):
+                out.append(f"{names[i]}: {v!r} passes as {req}")
+    return out
+
+
+def raw_answer_problems(code: str) -> list[str]:
+    out = []
+    for fn, arg in (("client_cvar_changed", "value"), ("fn_querycvar", "s_VALUE")):
+        if not re.search(r"fn_reject_client_value\([^)]*,\s*" + arg + r"\s*\)", body_of(code, fn)):
+            out.append(f"{fn}() does not hand the refused answer on")
+    rej = body_of(code, "fn_reject_client_value")
+    if not re.search(r"fn_printable_answer\(s_VALUE, raw,", rej) or not re.search(r"defer_enforcement\(.*, raw\)", rej):
+        out.append("fn_reject_client_value does not defer the printable answer")
+    if not re.search(r"log_amx\([^;]*?raw=\^\"%s\^\"\",[^;]*?,\s*raw\)", body_of(code, "fn_enforce_cvar")):
+        out.append("fn_enforce_cvar does not log the refused answer")
+    if "g_discordCvarRaw[id][i], g_discordCvarCorrected[id][i])" not in code:
+        out.append("the embed does not show the refused answer")
+    printable = body_of(code, "fn_printable_answer")
+    for need in ("< ' '", "> '~'", "== 34", "== 92", "== 96"):
+        if need not in printable:
+            out.append(f"fn_printable_answer no longer replaces characters {need}")
+    m = re.search(r"^#define\s+RAW_ANSWER_LEN\s+(\d+)", code, re.M)
+    if not m or int(m.group(1)) - 1 <= (max_len_of(code) or 0):
+        out.append("RAW_ANSWER_LEN does not leave room to show that an answer was too long")
+    return out
 
 
 def max_len_of(src: str) -> int | None:
@@ -140,10 +242,22 @@ def problems(src: str) -> list[str]:
     ip = re.search(r'inverse_p\[\]\s*=\s*"([^"]*)"', code)
     if ip and not model(ip.group(1), max_len):
         out.append("inverse_p would be rejected")
-    return out
+    return out + exact_problems(code, max_len) + raw_answer_problems(code)
 
 
 MUTATIONS = [
+    ("exact rule with a tolerance",
+     lambda s: s.replace("if (!(valueFromPlayer == calFloatValue || equal(s_VALUE, s_CALVALUE)))",
+                         "if (!(floatabs(valueFromPlayer - calFloatValue) <= 0.00005 || equal(s_VALUE, s_CALVALUE)))", 1)),
+    ("exact rule on the string alone",
+     lambda s: s.replace("if (!(valueFromPlayer == calFloatValue || equal(s_VALUE, s_CALVALUE)))",
+                         "if (!(equal(s_VALUE, s_CALVALUE)))", 1)),
+    ("m_pitch accepted at one sign only",
+     lambda s: s.replace("valueFromPlayer == -calFloatValue ||", "", 1)),
+    ("refused answer dropped before the log",
+     lambda s: s.replace("cvar_index >= MIN_MAX_CVAR_START, raw)", "cvar_index >= MIN_MAX_CVAR_START)", 1)),
+    ("refused answer logged with its quotes",
+     lambda s: s.replace("s[i] == 34 || ", "", 1)),
     ("query path back to raw floatstr",
      lambda s: s.replace("new Float:valueFromPlayer\n\tif (!fn_client_value(s_VALUE, valueFromPlayer)) {",
                          "new Float:valueFromPlayer = floatstr(s_VALUE)\n\tif (false) {", 1)),
