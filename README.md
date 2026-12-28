@@ -108,4 +108,4 @@ See [CHANGELOG.md](CHANGELOG.md) for version history.
 
 ## License
 
-GPL v2 — See [LICENSE](LICENSE).
+GPL v3 — See [LICENSE](LICENSE).

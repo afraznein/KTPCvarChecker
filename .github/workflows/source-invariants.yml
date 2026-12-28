@@ -1,10 +1,8 @@
 # Source-level invariants for ktp_cvar.sma.
 #
-# This repo has no Pawn test harness — plugin logic cannot be executed outside
-# a running AMXX server, and building an .amxx to try is not an option (it
-# churns an md5 that is pinned to a review). What CAN be checked without a
-# runtime is that the shipped source still carries fixes we already reasoned
-# through once. That is what this job does.
+# Plugin logic cannot be executed in CI: it needs a running AMXX server, and
+# Tier 1 Smoke only proves the plugin compiles. So these checks hold the
+# invariants: the shipped source still carries the fixes we reasoned through once.
 #
 # Not path-filtered, for the reason smoke.yml spells out: a filtered workflow
 # never reports on a PR it skips, so if this is ever promoted to a required
@@ -40,6 +38,18 @@ jobs:
         run: python3 tools/check_client_value.py
       - name: "%L calls pass what the dictionary line takes (v7.52)"
         run: python3 tools/check_lang_calls.py
+
+  compile-script:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet pytest
+      - name: overlapping compile.sh runs stay apart
+        run: python3 -m pytest tools/test_compile_tempdir.py -q
 
   # The vendored include is what CI compiles against; it must be KTPMatchHandler
   # main's copy, or CI checks signatures the fleet build does not use.
