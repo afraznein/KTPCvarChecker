@@ -1,0 +1,828 @@
+"""Runs the plugin's own Pawn function bodies against Python stand-ins for natives.
+
+Adapted from KTPFileChecker's tests/_pawn_sim.py. Strings are Python str; array
+arguments are passed by reference the way Pawn passes them, `buf[i]` handed to a
+string native is the substring from i, and a native writing into `buf[i]` writes
+from i. Declared sizes are tracked so `charsmax` and truncation behave as on the
+server. Anything outside the subset raises, so a function that grows one fails
+loudly instead of being half-simulated.
+"""
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+SOURCE = Path(__file__).resolve().parents[1] / "ktp_cvar.sma"
+
+# Constants the plugin takes from includes.
+INCLUDE_CONSTANTS = {
+    "HC_CONTINUE": 1, "EOS": 0, "PLUGIN_CONTINUE": 0, "PLUGIN_HANDLED": 1,
+    "KTP_DISCORD_CHANNEL_AUDIT": 2,
+    "KTP_DISCORD_COLOR_ORANGE": 0xFF8800, "KTP_DISCORD_COLOR_RED": 0xFF0000,
+    "print_chat": 3, "floatround_floor": 1,
+    "INVALID_HOOKCHAIN": 0, "FCVAR_SERVER": 4, "FCVAR_EXTDLL": 8,
+}
+
+CONFIGS_DIR = "addons/ktpamx/configs"
+
+# Natives whose argument at these positions is a string, so `x[i]` means "from i".
+STRING_ARGS = {
+    "copy": {2}, "equal": {0, 1}, "equali": {0, 1}, "strlen": {0},
+    "log_amx": None, "log_message": None, "log_to_file": None, "formatex": None,
+    "client_print": None, "ktp_discord_send_embed_audit": {0, 1},
+}
+
+
+def _strip_comments(text: str) -> str:
+    out, i, n = [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "^" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+        elif c == "'" and i + 2 < n and text[i + 2] == "'":
+            out.append(text[i:i + 3])
+            i += 3
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+        elif text.startswith("/*", i):
+            j = text.index("*/", i + 2)
+            out.append("\n" * text.count("\n", i, j))
+            i = j + 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _brace_block(text: str, open_at: int) -> str:
+    depth, i = 0, open_at
+    while True:
+        c = text[i]
+        if c == '"':
+            i += 1
+            while text[i] != '"':
+                i += 2 if text[i] == "^" else 1
+        elif c == "'" and text[i + 2] == "'":
+            i += 2
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_at:i + 1]
+        i += 1
+
+
+class PerSlot(dict):
+    """A global array indexed by slot; unset rows read as the default."""
+    def __init__(self, default):
+        super().__init__()
+        self.default = default
+
+    def __missing__(self, key):
+        return self.default
+
+
+class Table(dict):
+    """An array of two or more dimensions; a missing row is made on first use."""
+    def __init__(self, depth, default):
+        super().__init__()
+        self.depth, self.default = depth, default
+
+    def __missing__(self, key):
+        self[key] = PerSlot(self.default) if self.depth == 2 else Table(self.depth - 1, self.default)
+        return self[key]
+
+
+# This plugin's array prefixes and counters; every other array holds strings.
+_NUMBER_NAME = re.compile(r"g[ibf]_|g_defer(?!Raw)|g_queryOrder|\w+Counts?$")
+
+
+def _is_number_array(dims: list[str], tagged: bool) -> bool:
+    """One dimension holds numbers when it is tagged, sized per slot (33) or by a
+    MAX_ table constant; any other single dimension is a string buffer."""
+    return len(dims) == 1 and (tagged or dims[0] == "33" or dims[0].startswith("MAX_"))
+
+
+class Source:
+    def __init__(self, path: Path = SOURCE, text: str | None = None):
+        self.raw = path.read_text(encoding="utf-8") if text is None else text
+        self.code = _strip_comments(self.raw)
+        self.defines = {}
+        self.sizes: dict[str, int] = {}
+        for m in re.finditer(r"^#define (\w+)\s+(-?[\d.]+)\b", self.code, re.M):
+            v = m.group(2)
+            self.defines[m.group(1)] = float(v) if "." in v else int(v)
+        self.defines.update({"MAX_PLAYERS": 32})
+        for m in re.finditer(r"^#define (\w+)\s+(\([\w *()<+-]+\))\s*$", self.code, re.M):
+            self.defines[m.group(1)] = self.dim(m.group(2))
+        for m in re.finditer(r'^#define (\w+)\s+"([^"]*)"', self.code, re.M):
+            self.defines[m.group(1)] = _unescape(m.group(2))
+        for m in re.finditer(r'^new const (\w+)\[\] = "((?:\^.|[^"^])*)"', self.code, re.M):
+            self.defines[m.group(1)] = _unescape(m.group(2))
+        self.globals = {}
+        for m in re.finditer(r"^new (\w+:)?\s*(g[a-z]?_\w+)((?:\[[^\]\n]+\])*)(?: = ([^;{\n]+))?;?[ \t]*$",
+                             self.code, re.M):
+            tag, name, array, init = m.groups()
+            dims = re.findall(r"\[([^\]]*)\]", array)
+            if dims:
+                self.sizes[name] = self.dim(dims[-1])
+            number = bool(tag) or bool(_NUMBER_NAME.match(name))
+            depth = len(dims) if number else len(dims) - 1   # a string's last dimension is its size
+            if depth > 1:
+                self.globals[name] = Table(depth, 0 if number else "")
+            elif depth == 1:
+                self.globals[name] = PerSlot(0 if number else "")
+            elif dims:
+                self.globals[name] = ""
+            elif init is None:
+                self.globals[name] = 0
+            else:
+                init = init.strip()
+                self.globals[name] = {"true": True, "false": False}.get(
+                    init, float(init) if re.fullmatch(r"-?\d+\.\d+", init)
+                    else int(init) if re.fullmatch(r"-?\d+", init) else 0)
+
+    def dim(self, text: str) -> int:
+        text = text.strip()
+        # Constant expressions of defines only, such as `MAX_PLAYERS + 1`.
+        value = re.sub(r"[A-Za-z_]\w*", lambda m: str(int(self.defines[m.group()])), text)
+        if not re.fullmatch(r"[\d\s+*()<-]+", value):
+            raise ValueError(f"cannot size {text!r}")
+        return int(eval(value, {"__builtins__": {}}))  # noqa: S307
+
+    def function(self, name: str):
+        m = re.search(rf"^(?:public |stock )?(?:bool:|Float:)?{name}\((?P<params>[^)]*)\)\s*\{{",
+                      self.code, re.M)
+        if m is None:
+            return None
+        body = re.sub(r"^\s*#.*$", "", _brace_block(self.code, m.end() - 1), flags=re.M)
+        params, defaults = [], {}
+        for p in m.group("params").split(","):
+            p, _, default = p.partition("=")
+            p = p.strip()
+            if p:
+                name = re.sub(r"^(?:const\s+)?(?:\w+:)?", "", p).split("[")[0].strip()
+                params.append(name)
+                if default.strip():
+                    defaults[name] = Parser("{" + default.strip() + ";}").block()[1][0][1]
+        return params, defaults, Parser(body).block()
+
+
+_TOKEN = re.compile(r"""
+    (?P<ws>\s+)
+  | (?P<str>"(?:\^.|[^"^])*")
+  | (?P<chr>'(?:\^.|[^'^])')
+  | (?P<tag>[A-Za-z_]\w*:(?=[A-Za-z_(]))
+  | (?P<num>0x[0-9A-Fa-f]+|\d+\.\d+|\d+)
+  | (?P<id>[A-Za-z_]\w*)
+  | (?P<op>&&|\|\||==|!=|<=|>=|<<|>>|\+\+|--|\+=|-=|[-+*/%!<>=?:(){}\[\],;&|~.])
+""", re.X)
+
+
+def _unescape(s: str) -> str:
+    return re.sub(r"\^(.)", lambda m: {"n": "\n", "t": "\t", "0": "\0"}.get(m.group(1), m.group(1)), s)
+
+
+def tokenize(text: str):
+    """Tokens, plus for each one whether a newline came before it (Pawn without
+    semicolons ends a statement at the end of the line)."""
+    toks, nl, pos, saw_nl = [], [], 0, False
+    while pos < len(text):
+        m = _TOKEN.match(text, pos)
+        if not m:
+            raise SyntaxError(f"cannot lex {text[pos:pos + 30]!r}")
+        pos = m.end()
+        kind = m.lastgroup
+        if kind == "ws":
+            saw_nl = saw_nl or "\n" in m.group()
+            continue
+        if kind == "tag":
+            continue
+        val = m.group()
+        if kind == "str":
+            val = _unescape(val[1:-1])
+        elif kind == "chr":
+            kind, val = "num", ord(_unescape(val[1:-1]))
+        elif kind == "num":
+            val = int(val, 16) if val.startswith("0x") else float(val) if "." in val else int(val)
+        toks.append((kind, val))
+        nl.append(saw_nl)
+        saw_nl = False
+    toks.append(("eof", None))
+    nl.append(True)
+    return toks, nl
+
+
+_BINARY = {"||": 1, "&&": 2, "|": 3, "&": 4, "==": 5, "!=": 5, "<": 6, ">": 6, "<=": 6, ">=": 6,
+           "+": 7, "-": 7, "*": 8, "/": 8, "%": 8}
+
+
+class Parser:
+    def __init__(self, text: str):
+        self.toks, self.nl = tokenize(text)
+        self.i = 0
+
+    def at_statement_end(self):
+        return self.peek(";") or self.peek("}") or self.nl[self.i]
+
+    def end_statement(self):
+        if self.peek(";"):
+            self.take(";")
+        elif not (self.peek("}") or self.nl[self.i]):
+            raise SyntaxError(f"expected end of statement, got {self.toks[self.i]!r}")
+
+    def peek(self, val=None):
+        kind, v = self.toks[self.i]
+        return v == val and kind == "op" if val is not None else (kind, v)
+
+    def take(self, val=None):
+        tok = self.toks[self.i]
+        if val is not None and not (tok[0] == "op" and tok[1] == val):
+            raise SyntaxError(f"expected {val!r}, got {tok!r}")
+        self.i += 1
+        return tok
+
+    def block(self):
+        self.take("{")
+        out = []
+        while not self.peek("}"):
+            out.append(self.statement())
+        self.take("}")
+        return ("block", out)
+
+    def statement(self):
+        kind, v = self.peek()
+        if kind == "op" and v == "{":
+            return self.block()
+        if kind == "id" and v == "if":
+            self.take()
+            self.take("(")
+            cond = self.expr()
+            self.take(")")
+            then = self.statement()
+            other = None
+            if self.peek() == ("id", "else"):
+                self.take()
+                other = self.statement()
+            return ("if", cond, then, other)
+        if kind == "id" and v == "return":
+            self.take()
+            value = None if self.at_statement_end() else self.expr()
+            self.end_statement()
+            return ("return", value)
+        if kind == "id" and v in ("new", "static"):
+            self.take()
+            decls = []
+            while True:
+                _, name = self.take()
+                init = ("num", 0)
+                dims = []
+                while self.peek("["):
+                    self.take("[")
+                    size = []
+                    while not self.peek("]"):
+                        size.append(str(self.take()[1]))
+                    self.take("]")
+                    dims.append("".join(size))
+                if len(dims) == 2:
+                    init = ("rows", "")
+                elif dims:
+                    init = ("rows", 0) if _is_number_array(dims, False) else ("str", "")
+                if self.peek("="):
+                    self.take()
+                    init = self.expr()
+                decls.append((name, init, dims))
+                if not self.peek(","):
+                    break
+                self.take(",")
+            self.end_statement()
+            return ("new", decls)
+        if kind == "id" and v == "while":
+            self.take()
+            self.take("(")
+            cond = self.expr()
+            self.take(")")
+            return ("while", cond, self.statement())
+        if kind == "id" and v in ("break", "continue"):
+            self.take()
+            self.end_statement()
+            return (v,)
+        if kind == "id" and v == "for":
+            self.take()
+            self.take("(")
+            if self.peek(";"):
+                self.take(";")
+                init = None
+            elif self.peek() == ("id", "new"):
+                init = self.statement()
+            else:
+                init = ("expr", self.expr())
+                self.take(";")
+            cond = None if self.peek(";") else self.expr()
+            self.take(";")
+            step = None if self.peek(")") else self.expr()
+            self.take(")")
+            return ("for", init, cond, step, self.statement())
+        if kind == "id" and v == "switch":
+            self.take()
+            self.take("(")
+            subject = self.expr()
+            self.take(")")
+            self.take("{")
+            cases, default = [], None
+            while not self.peek("}"):
+                _, word = self.take()
+                if word == "default":
+                    self.take(":")
+                    default = self.statement()
+                    continue
+                if word != "case":
+                    raise SyntaxError(f"expected case, got {word!r}")
+                values = [self.ternary()]
+                while self.peek(","):
+                    self.take()
+                    values.append(self.ternary())
+                self.take(":")
+                cases.append((values, self.statement()))
+            self.take("}")
+            return ("switch", subject, cases, default)
+        if kind == "id" and v == "do":
+            raise NotImplementedError(f"statement {v!r} is not simulated")
+        e = self.expr()
+        self.end_statement()
+        return ("expr", e)
+
+    def expr(self):
+        left = self.ternary()
+        for op in ("=", "+=", "-="):
+            if self.peek(op):
+                self.take()
+                return ("assign", op, left, self.expr())
+        return left
+
+    def ternary(self):
+        cond = self.binary(1)
+        if self.peek("?"):
+            self.take()
+            a = self.expr()
+            self.take(":")
+            b = self.expr()
+            return ("cond", cond, a, b)
+        return cond
+
+    def binary(self, level):
+        left = self.unary()
+        while True:
+            kind, v = self.peek()
+            if kind != "op" or v not in _BINARY or _BINARY[v] < level:
+                return left
+            self.take()
+            left = ("bin", v, left, self.binary(_BINARY[v] + 1))
+
+    def unary(self):
+        for op, kind in (("!", "not"), ("-", "neg"), ("~", "inv")):
+            if self.peek(op):
+                self.take()
+                return (kind, self.unary())
+        return self.postfix(self.primary())
+
+    def primary(self):
+        kind, v = self.take()
+        if kind in ("num", "str"):
+            return (kind, v)
+        if kind == "id":
+            if v in ("true", "false"):
+                return ("num", v == "true")
+            return ("var", v)
+        if kind == "op" and v == "(":
+            e = self.expr()
+            self.take(")")
+            return e
+        if kind == "op" and v == "{":
+            items = []
+            while not self.peek("}"):
+                items.append(self.expr())
+                if self.peek(","):
+                    self.take()
+            self.take("}")
+            return ("arr", items)
+        raise SyntaxError(f"unexpected {v!r}")
+
+    def postfix(self, node):
+        while True:
+            if self.peek("("):
+                self.take()
+                args = []
+                while not self.peek(")"):
+                    if self.peek("."):
+                        self.take()
+                        self.take()
+                        self.take("=")
+                    args.append(self.expr())
+                    if self.peek(","):
+                        self.take()
+                self.take(")")
+                node = ("call", node[1], args)
+            elif self.peek("++") or self.peek("--"):
+                _, op = self.take()
+                node = ("postinc", node, 1 if op == "++" else -1)
+            elif self.peek("["):
+                self.take()
+                if self.peek("]"):          # charsmax(x[]): the row, not an element
+                    self.take()
+                    continue
+                idx = self.expr()
+                self.take("]")
+                node = ("index", node, idx)
+            else:
+                return node
+
+
+class _Break(Exception):
+    pass
+
+
+class _Continue(Exception):
+    pass
+
+
+class _Return(Exception):
+    def __init__(self, value):
+        self.value = value
+
+
+def pawn_format(fmt: str, args) -> str:
+    conv = iter(args)
+
+    def one(m):
+        spec = m.group()
+        if spec == "%%":
+            return "%"
+        val = next(conv)
+        if spec.endswith(("d", "i")):
+            return str(int(val))
+        if spec.endswith("f"):
+            return spec % float(val)
+        return str(val)
+    return re.sub(r"%%|%[-\d.]*[dsfi]", one, fmt)
+
+
+class Sim:
+    def __init__(self, source: Source | None = None):
+        self.src = source or Source()
+        self.g = dict(INCLUDE_CONSTANTS)
+        self.g.update(self.src.globals)
+        self.g.update(self.src.defines)
+        self.sizes = dict(self.src.sizes)
+        self.cvars: dict[str, str] = {}
+        self._pcvars: list[str] = []
+        self.logs: list[str] = []
+        self.engine_log: list[str] = []
+        self.embeds: list[tuple[str, str]] = []
+        self.chat: list[str] = []
+        self.players: dict[int, dict] = {}
+        self.tasks: dict[int, str] = {}
+        self.files: dict[str, str] = {}
+        self.discord_enabled = True
+        self.now = 100.0
+        self._handles: list[list] = []
+        self._tries: list[dict] = []
+        self._funcs = {}
+
+    def player(self, pid, **fields):
+        p = self.players.setdefault(int(pid), {})
+        p.update(fields)
+        return p
+
+    def run_tasks(self):
+        """Fire every pending task once, the way the next server frames would."""
+        while self.tasks:
+            tid, fn = self.tasks.popitem()
+            self.call(fn, [tid])
+
+    # ---- natives ----
+    def native(self, name, args, out):
+        if name == "copy":
+            out(0, str(args[2])[:int(args[1])])
+            return min(len(str(args[2])), int(args[1]))
+        if name == "formatex":
+            text = pawn_format(args[2], args[3:])[:max(0, int(args[1]))]
+            out(0, text)
+            return len(text)
+        if name == "trim":
+            out(0, str(args[0]).strip(" \t\r\n"))
+            return 0
+        if name == "strtolower":
+            out(0, str(args[0]).lower())
+            return 0
+        if name == "strlen":
+            return len(str(args[0]))
+        if name == "equal":
+            a, b = str(args[0]), str(args[1])
+            if len(args) > 2 and int(args[2]) > 0:
+                a, b = a[:int(args[2])], b[:int(args[2])]
+            return a == b
+        if name == "equali":
+            a, b = str(args[0]).lower(), str(args[1]).lower()
+            if len(args) > 2 and int(args[2]) > 0:
+                a, b = a[:int(args[2])], b[:int(args[2])]
+            return a == b
+        if name in ("get_user_name", "get_user_authid", "get_user_ip"):
+            key = {"get_user_name": "name", "get_user_authid": "auth", "get_user_ip": "ip"}[name]
+            default = {"name": "PlayerOne", "auth": "STEAM_0:0:42", "ip": "198.51.100.1"}[key]
+            out(1, str(self.player(args[0]).get(key, default))[:int(args[2])])
+            return 0
+        if name == "get_user_userid":
+            return self.player(args[0]).get("userid", int(args[0]) + 100)
+        if name == "get_gametime":
+            return self.now
+        if name == "floatstr":
+            return float(re.match(r"-?[\d.]*", str(args[0])).group() or 0)
+        if name == "floatround":
+            return int(args[0] // 1)   # only floatround_floor is used here
+        if name == "register_cvar":
+            self.cvars.setdefault(str(args[0]), str(args[1]))
+            self._pcvars.append(str(args[0]))
+            return len(self._pcvars)
+        if name == "get_pcvar_num":
+            return int(float(self.cvars[self._pcvars[int(args[0]) - 1]]))
+        if name == "get_cvar_num":
+            return int(float(self.cvars.get(str(args[0]), "0")))
+        if name == "get_cvar_float":
+            return float(self.cvars.get(str(args[0]), "0"))
+        if name == "get_localinfo":
+            out(1, CONFIGS_DIR if args[0] == "amxx_configsdir" else "")
+            return 0
+        if name == "get_mapname":
+            out(0, "dod_test")
+            return 0
+        if name == "set_task":
+            self.tasks[int(args[2]) if len(args) > 2 else 0] = str(args[1])
+            return 1
+        if name == "remove_task":
+            return 1 if self.tasks.pop(int(args[0]), None) else 0
+        if name == "fopen":
+            path, mode = str(args[0]), str(args[1])
+            if mode.startswith("r") and path not in self.files:
+                return 0
+            self._handles.append([path, 0])
+            return len(self._handles)
+        if name == "feof":
+            path, at = self._handles[int(args[0]) - 1]
+            return at >= len(self.files[path])
+        if name == "fgets":
+            # The native reads the whole line, then keeps what fits the buffer.
+            handle = self._handles[int(args[0]) - 1]
+            text = self.files[handle[0]]
+            end = text.find("\n", handle[1])
+            end = len(text) if end == -1 else end + 1
+            line = text[handle[1]:end]
+            handle[1] = end
+            out(1, line[:int(args[2])])
+            return min(len(line), int(args[2]))
+        if name == "fclose":
+            return 0
+        if name == "TrieCreate":
+            self._tries.append({})
+            return len(self._tries)
+        if name == "TrieKeyExists":
+            return str(args[1]) in self._tries[int(args[0]) - 1]
+        if name == "TrieSetCell":
+            self._tries[int(args[0]) - 1][str(args[1])] = args[2]
+            return 1
+        if name == "TrieGetCell":
+            trie = self._tries[int(args[0]) - 1]
+            if str(args[1]) not in trie:
+                return 0
+            out(2, trie[str(args[1])])
+            return 1
+        if name in ("register_plugin", "KTP_RegisterVersion", "ktp_discord_load_config"):
+            return 0
+        if name == "log_amx":
+            self.logs.append(pawn_format(args[0], args[1:]))
+            return 0
+        if name in ("log_message", "log_to_file"):
+            fmt_at = 1 if name == "log_to_file" else 0
+            self.engine_log.append(pawn_format(args[fmt_at], args[fmt_at + 1:]))
+            return 0
+        if name == "client_print":
+            self.chat.append(pawn_format(args[2], args[3:]))
+            return 0
+        if name == "ktp_discord_is_enabled":
+            return self.discord_enabled
+        if name == "ktp_discord_send_embed_audit":
+            self.embeds.append((args[0], args[1]))
+            return True
+        raise NotImplementedError(f"native {name!r} is not simulated")
+
+    # ---- evaluation ----
+    def call(self, name, args, refs=None):
+        if name not in self._funcs:
+            self._funcs[name] = self.src.function(name)
+        fn = self._funcs[name]
+        if fn is None:
+            store = {}
+            ret = self.native(name, args, lambda i, v: store.__setitem__(i, v))
+            for i, v in store.items():
+                if refs is None or refs[i] is None:
+                    raise NotImplementedError(f"{name} writes argument {i}, which is not a variable")
+                refs[i](v)
+            return ret
+        params, defaults, body = fn
+        local = dict(zip(params, args))
+        for name in params[len(args):]:
+            if name in defaults:
+                local[name] = self._eval(defaults[name], {})
+        try:
+            self._exec(body, local)
+            ret = 0
+        except _Return as r:
+            ret = r.value
+        if refs:
+            for i, p in enumerate(params):
+                if i < len(refs) and refs[i] is not None and isinstance(local.get(p), str):
+                    refs[i](local[p])
+        return ret
+
+    def _exec(self, node, local):
+        kind = node[0]
+        if kind == "block":
+            for st in node[1]:
+                self._exec(st, local)
+        elif kind == "if":
+            if self._eval(node[1], local):
+                self._exec(node[2], local)
+            elif node[3] is not None:
+                self._exec(node[3], local)
+        elif kind == "return":
+            raise _Return(None if node[1] is None else self._eval(node[1], local))
+        elif kind == "new":
+            for name, init, dims in node[1]:
+                if dims:
+                    self.sizes[name] = self.src.dim(dims[-1])
+                local[name] = self._eval(init, local)
+        elif kind == "switch":
+            _, subject, cases, default = node
+            value = self._eval(subject, local)
+            for values, body in cases:
+                if any(self._eval(v, local) == value for v in values):
+                    self._exec(body, local)
+                    break
+            else:
+                if default is not None:
+                    self._exec(default, local)
+        elif kind == "expr":
+            self._eval(node[1], local)
+        elif kind == "while":
+            guard = 0
+            while self._eval(node[1], local):
+                guard += 1
+                if guard > 100_000:
+                    raise RuntimeError("runaway loop")
+                try:
+                    self._exec(node[2], local)
+                except _Break:
+                    break
+                except _Continue:
+                    continue
+        elif kind == "for":
+            _, init, cond, step, body = node
+            if init is not None:
+                self._exec(init, local)
+            guard = 0
+            while cond is None or self._eval(cond, local):
+                guard += 1
+                if guard > 100_000:
+                    raise RuntimeError("runaway loop")
+                try:
+                    self._exec(body, local)
+                except _Break:
+                    break
+                except _Continue:
+                    pass
+                if step is not None:
+                    self._eval(step, local)
+        elif kind == "break":
+            raise _Break()
+        elif kind == "continue":
+            raise _Continue()
+        else:
+            raise NotImplementedError(kind)
+
+    def _lookup(self, name, local):
+        if name in local:
+            return local[name]
+        if name in self.g:
+            return self.g[name]
+        raise NameError(f"unknown symbol {name!r}")
+
+    def _store(self, name, value, local):
+        (local if name in local else self.g)[name] = value
+
+    def _ref(self, node, local):
+        if node[0] == "var":
+            return lambda v, n=node[1]: self._store(n, v, local)
+        if node[0] == "index":
+            base = self._eval(node[1], local)
+            key = int(self._eval(node[2], local))
+            if isinstance(base, (PerSlot, Table)):
+                return lambda v: base.__setitem__(key, v)
+            write = self._ref(node[1], local)
+            if isinstance(base, str) and write is not None:
+                return lambda v: write(base[:key] + str(v))
+        return None
+
+    def _arg(self, fname, i, node, local):
+        positions = STRING_ARGS.get(fname, ())
+        if node[0] == "index" and (positions is None or i in positions):
+            base = self._eval(node[1], local)
+            if isinstance(base, str):
+                return base[int(self._eval(node[2], local)):]
+        return self._eval(node, local)
+
+    def _eval(self, node, local):
+        kind = node[0]
+        if kind in ("num", "str"):
+            return node[1]
+        if kind == "rows":
+            return PerSlot(node[1])
+        if kind == "arr":
+            return [self._eval(item, local) for item in node[1]]
+        if kind == "var":
+            return self._lookup(node[1], local)
+        if kind == "not":
+            return not self._eval(node[1], local)
+        if kind == "neg":
+            return -self._eval(node[1], local)
+        if kind == "inv":
+            return ~int(self._eval(node[1], local))
+        if kind == "cond":
+            return self._eval(node[2] if self._eval(node[1], local) else node[3], local)
+        if kind == "index":
+            base, idx = self._eval(node[1], local), int(self._eval(node[2], local))
+            if isinstance(base, (PerSlot, Table, list)):
+                return base[idx]
+            return ord(base[idx]) if idx < len(base) else 0
+        if kind == "bin":
+            op = node[1]
+            if op == "&&":
+                return bool(self._eval(node[2], local)) and bool(self._eval(node[3], local))
+            if op == "||":
+                return bool(self._eval(node[2], local)) or bool(self._eval(node[3], local))
+            a, b = self._eval(node[2], local), self._eval(node[3], local)
+            return {"==": lambda: a == b, "!=": lambda: a != b, "<": lambda: a < b,
+                    ">": lambda: a > b, "<=": lambda: a <= b, ">=": lambda: a >= b,
+                    "+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b,
+                    "/": lambda: a // b if isinstance(a, int) and isinstance(b, int) else a / b,
+                    "%": lambda: a % b, "&": lambda: int(a) & int(b), "|": lambda: int(a) | int(b)}[op]()
+        if kind == "postinc":
+            if node[1][0] == "index":
+                old = self._eval(node[1], local)
+                self._ref(node[1], local)(old + node[2])
+                return old
+            if node[1][0] != "var":
+                raise NotImplementedError("++ on a non-variable")
+            old = self._lookup(node[1][1], local)
+            self._store(node[1][1], old + node[2], local)
+            return old
+        if kind == "assign":
+            op, target, value = node[1], node[2], self._eval(node[3], local)
+            if target[0] == "index" and op == "=":
+                container = self._eval(target[1], local)
+                idx = int(self._eval(target[2], local))
+                if isinstance(container, (PerSlot, Table)):
+                    container[idx] = value
+                    return value
+                if not isinstance(container, str):
+                    raise NotImplementedError("assignment into a non-string array")
+                s = container[:idx] if value == 0 else container[:idx] + chr(value) + container[idx + 1:]
+                write = self._ref(target[1], local)
+                if write is None:
+                    raise NotImplementedError("string write through an unsupported reference")
+                write(s)
+                return value
+            if target[0] != "var":
+                raise NotImplementedError("assignment to a non-variable")
+            if op == "+=":
+                value = self._lookup(target[1], local) + value
+            elif op == "-=":
+                value = self._lookup(target[1], local) - value
+            self._store(target[1], value, local)
+            return value
+        if kind == "call" and node[1] == "charsmax":
+            target = node[2][0]
+            if target[0] != "var" or target[1] not in self.sizes:
+                raise NotImplementedError(f"charsmax of an unsized buffer: {target!r}")
+            return self.sizes[target[1]] - 1
+        if kind == "call":
+            name, arg_nodes = node[1], node[2]
+            args = [self._arg(name, i, a, local) for i, a in enumerate(arg_nodes)]
+            refs = [self._ref(a, local) for a in arg_nodes]
+            return self.call(name, args, refs)
+        raise NotImplementedError(kind)
