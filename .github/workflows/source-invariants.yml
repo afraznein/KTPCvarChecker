@@ -51,6 +51,18 @@ jobs:
       - name: overlapping compile.sh runs stay apart
         run: python3 -m pytest tools/test_compile_tempdir.py -q
 
+  embed-names:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install --quiet pytest
+      - name: player names are escaped in every embed
+        run: python3 -m pytest tools/test_embed_names.py -q
+
   # The vendored include is what CI compiles against; it must be KTPMatchHandler
   # main's copy, or CI checks signatures the fleet build does not use.
   matchhandler-include:

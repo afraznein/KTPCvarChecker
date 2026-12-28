@@ -18,6 +18,16 @@ All notable changes to KTP Cvar Checker will be documented in this file.
   distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
   `%s`, matching the bound string 7.38 passes. Live md5 `9bde50a64dba40c92eaf58134cca6616`.
 
+## 7.53
+
+**Player names are markdown-escaped in Discord embeds.** Characters such as `*`, `` ` `` and `[` in a
+name could change the layout of the embed or render as a link. The violation, query-silence and
+tier-silence embeds now escape them, as KTPFileChecker does. Chat and the log keep the name as typed.
+
+**Joining players no longer get a chat line with the plugin's name and version.** It was sent 5 s after
+each join and told every client which version was running. `amx_ktp_versions`, the `ktp_cvar_version`
+cvar and the startup log line still report it.
+
 ## 7.52
 
 **Exact rules compare exactly.** An exact rule (`gl_picmip 0`, `m_side 0.8`) now accepts the required

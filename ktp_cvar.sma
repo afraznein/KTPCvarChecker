@@ -2,10 +2,12 @@
  *   Title:    KTP Cvar Settings (fcos)
  *   Author:   Nein_
  *
- *   Current Version:   7.52
- *   Release Date:      2026-12-27
+ *   Current Version:   7.53
+ *   Release Date:      2026-12-28
  *
  *   Changelog:
+ *   7.53 2026-12-28 - Player names are markdown-escaped in Discord embeds. The chat line with the
+ *                     plugin name and version, sent to each player 5 s after joining, is gone.
  *   7.52 2026-12-27 - Exact rules compare exactly. An answer that is not a plain decimal is logged as the
  *                     client sent it, and chat and the embed show that text for it and for every
  *                     exact rule. The startup line names the author again.
@@ -334,7 +336,7 @@
 // ============================================================================
 
 #define PLUGIN_NAME    "KTP Cvar Checker"
-#define PLUGIN_VERSION "7.52"
+#define PLUGIN_VERSION "7.53"
 #define PLUGIN_AUTHOR  "Nein_"
 
 // ============================================================================
@@ -461,8 +463,10 @@ new gs_logip[16]
 // evict and fragment each other's embed — the common case at match start, not an
 // edge case. Slot is the index; identity is re-verified on authid for slot reuse.
 #define DISCORD_NAME_LEN   32
+#define ESCAPED_NAME_LEN   (DISCORD_NAME_LEN * 2)  // Every character of a name can take a backslash
 #define DISCORD_AUTHID_LEN 35
 #define DISCORD_IP_LEN     22
+new const gs_MARKDOWN_CHARS[] = "\*_~`|[]()<>#"
 new g_discordPlayerName[MAX_PLAYERS + 1][DISCORD_NAME_LEN]
 new g_discordPlayerAuthid[MAX_PLAYERS + 1][DISCORD_AUTHID_LEN]
 new g_discordPlayerIp[MAX_PLAYERS + 1][DISCORD_IP_LEN]
@@ -958,13 +962,6 @@ public client_cvar_changed(id, const cvar[], const value[]) {
 // CLIENT EVENTS
 // ============================================================================
 
-public fn_msginitial(id) {
-	if (id < 1 || id > MAX_PLAYERS || !is_user_connected(id))
-		return
-
-	client_print(id, print_chat, "%s version %s by %s", PLUGIN_NAME, PLUGIN_VERSION, PLUGIN_AUTHOR)
-}
-
 public client_putinserver(id) {
 	if (id < 1 || id > MAX_PLAYERS)
 		return
@@ -1032,7 +1029,6 @@ public client_putinserver(id) {
 		gb_tierAlerted[id][t] = false
 	}
 
-	set_task(5.0, "fn_msginitial", id)
 	// v7.27: initial sweep starts at 1.0s (was 7.5s — a ~7.5s zero-enforcement
 	// window per connect, repeatable by reconnecting). The sweep now queries
 	// priority cvars first (g_queryOrder), so the cvars that matter are
@@ -1364,6 +1360,32 @@ stock fn_note_tier_response(id, cvar_index) {
 	gb_tierAlerted[id][tier] = false
 }
 
+// Discord renders markdown in an embed, so a name could carry a masked link or break the fields after it.
+// Same helper as KTPFileChecker and KTPAdminAudit; keep the three alike.
+stock bool:contain_char(const set[], c) {
+	for (new i = 0; set[i] != EOS; i++) {
+		if (set[i] == c)
+			return true
+	}
+	return false
+}
+
+stock escape_markdown(const input[], output[], maxlen) {
+	new pos = 0
+	for (new i = 0; input[i] != EOS; i++) {
+		if (contain_char(gs_MARKDOWN_CHARS, input[i])) {
+			if (pos + 2 > maxlen)
+				break
+			output[pos++] = '\'
+		}
+		else if (pos + 1 > maxlen)
+			break
+		output[pos++] = input[i]
+	}
+	output[pos] = EOS
+	return pos
+}
+
 stock fn_alert_tier_silence(id, tier) {
 	gb_tierAlerted[id][tier] = true
 
@@ -1379,10 +1401,11 @@ stock fn_alert_tier_silence(id, tier) {
 		PLUGIN_NAME, tierName, gs_logauthid, gs_logname, gs_logip, gi_unansweredTier[id][tier], window)
 
 	if (get_pcvar_num(gp_cvar_discord) && ktp_discord_is_enabled()) {
-		new description[512]
+		new description[640], name[ESCAPED_NAME_LEN]
+		escape_markdown(gs_logname, name, charsmax(name))
 		formatex(description, charsmax(description),
 			"**Player:** %s^n**SteamID:** %s^n**IP:** %s^n^n%d consecutive %s-tier cvar queries unanswered over %.0f seconds while OTHER queries are being answered — selective-blocking signature (that tier's cvars are unvalidated for this client). Tripwire only, no action taken.",
-			gs_logname, gs_logauthid, gs_logip, gi_unansweredTier[id][tier], tierName, window)
+			name, gs_logauthid, gs_logip, gi_unansweredTier[id][tier], tierName, window)
 		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> CVAR Tier Silence", description, KTP_DISCORD_COLOR_RED)
 	}
 }
@@ -1400,10 +1423,11 @@ stock fn_alert_query_silence(id) {
 		PLUGIN_NAME, gs_logauthid, gs_logname, gs_logip, gi_unansweredQueries[id], window)
 
 	if (get_pcvar_num(gp_cvar_discord) && ktp_discord_is_enabled()) {
-		new description[512]
+		new description[640], name[ESCAPED_NAME_LEN]
+		escape_markdown(gs_logname, name, charsmax(name))
 		formatex(description, charsmax(description),
 			"**Player:** %s^n**SteamID:** %s^n**IP:** %s^n^n%d consecutive cvar queries unanswered over %.0f seconds.^nClient is answering no cvar queries at all — enforcement is blind to it. Tripwire only, no action taken.",
-			gs_logname, gs_logauthid, gs_logip, gi_unansweredQueries[id], window)
+			name, gs_logauthid, gs_logip, gi_unansweredQueries[id], window)
 		ktp_discord_send_embed_audit("<:KTP:1002382703020212245> CVAR Query Silence", description, KTP_DISCORD_COLOR_RED)
 	}
 }
@@ -2279,8 +2303,9 @@ flush_discord_violations(id) {
 		return
 
 	// Build description with all cvars
-	new description[2048]
+	new description[2048], name[ESCAPED_NAME_LEN]
 	new pos = 0
+	escape_markdown(g_discordPlayerName[id], name, charsmax(name))
 
 	// Calculate total violations (sum of all counts)
 	new total_violations = 0
@@ -2290,7 +2315,7 @@ flush_discord_violations(id) {
 
 	pos += formatex(description[pos], charsmax(description) - pos,
 		"**Player:** %s^n**SteamID:** %s^n**IP:** %s^n^n**Violations (%d total, %d unique):**^n",
-		g_discordPlayerName[id], g_discordPlayerAuthid[id], g_discordPlayerIp[id], total_violations, g_discordViolationCount[id])
+		name, g_discordPlayerAuthid[id], g_discordPlayerIp[id], total_violations, g_discordViolationCount[id])
 
 	// Add cvar list (integer format for the player's value on large cvars like rate/cmdrate;
 	// the corrected side is the table string and needs no formatting)
