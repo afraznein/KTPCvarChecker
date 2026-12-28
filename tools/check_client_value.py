@@ -22,6 +22,15 @@ absent cvar is not corrected every poll). Anything else is a violation.
   Part 2 runs a Python model of that body over the accepted and rejected forms,
   and over every table string (a correction the helper would reject would loop).
 
+  Part 3 runs the conditions of fn_checkvalues, taken from the source, over every
+  exact rule. Each way a client writes the required value back (the table string,
+  the engine's own "%f" and "%d", padded and shortened decimals) must pass, and the
+  nearest value that is not the required one must be corrected.
+
+  A refused answer must reach the log as printable text. Chat, the blocked notice and
+  the embed must show the text of a refused answer and of any exact-rule answer, within
+  what a client shows of one line, and a cut embed list must say how many are missing.
+
 Mutations at the bottom each break one property and must fail the check.
 
     python3 tools/check_client_value.py [--sma ktp_cvar.sma]
@@ -34,6 +43,7 @@ import argparse
 import hashlib
 import os
 import re
+import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -70,6 +80,157 @@ def model(s: str, max_len: int) -> bool:
             return False
         i += 1
     return digits > 0
+
+
+def f32(s: str) -> float:
+    """AMXX floatstr() on a value fn_client_value accepts."""
+    return struct.unpack("f", struct.pack("f", float(s)))[0]
+
+
+def step(v: float, up: bool) -> float:
+    """The float32 next to v."""
+    bits = struct.unpack("i", struct.pack("f", v))[0] + (1 if up == (v >= 0) else -1)
+    return struct.unpack("f", struct.pack("i", bits))[0]
+
+
+def written_back(required: str) -> list[str]:
+    """Every way a client writes the required value: typed or corrected (verbatim),
+    Cvar_SetValue ("%d" for a whole number, else "%f"), and equal decimals."""
+    v = f32(required)
+    forms = [required, "%f" % v, "%g" % v]
+    forms.append(required + ("000" if "." in required else ".0"))
+    if v == int(v):
+        forms += ["%d" % v, required + "."]
+    if required.lstrip("-").startswith("0."):
+        forms.append(required.replace("0.", ".", 1))
+    if v == 0:
+        forms += ["-0", "-0.0", "00", "0.000000"]
+    return forms
+
+
+def not_required(required: str, max_len: int) -> list[str]:
+    """The nearest plain decimals that are a different float."""
+    v = f32(required)
+    if v == 0:
+        tiny = "0." + "0" * (max_len - 3) + "1"
+        return [tiny, "-" + tiny.replace("00", "0", 1), "1", "-1"]
+    return ["%.12f" % step(v, True), "%.12f" % step(v, False), "0", "%f" % (v * 2)]
+
+
+def exact_verdict(cond: str, answer: str, required: str, eps: float) -> bool:
+    """fn_checkvalues' own condition, translated and run. True when it corrects."""
+    expr = re.sub(r"!(?!=)", " not ", cond).replace("&&", " and ").replace("||", " or ")
+    return bool(eval(" ".join(expr.split()), {"__builtins__": {}}, {  # noqa: S307
+        "valueFromPlayer": f32(answer), "calFloatValue": f32(required),
+        "s_VALUE": answer, "s_CALVALUE": required, "inverse_p": "-" + required,
+        "equal": lambda a, b: a == b, "floatabs": abs, "FLOAT_PRECISION": eps}))
+
+
+def exact_problems(code: str, max_len: int) -> list[str]:
+    body = body_of(code, "fn_checkvalues")
+    conds = re.findall(r"if\s*\((!.*?)\)\s*\{\s*isInvalid = true", body, re.S)
+    if len(conds) != 2 or "M_PITCH_INDEX" not in body[:body.find(conds[0])]:
+        return ["fn_checkvalues: expected the m_pitch condition, then the general one"]
+    m = re.search(r"FLOAT_PRECISION\s*=\s*([0-9.]+)", code)
+    eps = float(m.group(1)) if m else 0.0
+    start = int(re.search(r"#define\s+MIN_MAX_CVAR_START\s+(\d+)", code).group(1))
+    pitch = int(re.search(r"#define\s+M_PITCH_INDEX\s+(\d+)", code).group(1))
+    out = []
+    names, cal = table(code, "gs_cvars"), table(code, "gs_calvalues")
+    for i in range(start):
+        req, cond = cal[i], conds[0] if i == pitch else conds[1]
+        good, bad = written_back(req), not_required(req, max_len)
+        if i == pitch:
+            good += written_back("-" + req)
+            bad += not_required("-" + req, max_len)
+        for v in good:
+            if not model(v, max_len) or exact_verdict(cond, v, req, eps):
+                out.append(f"{names[i]}: the client's {v!r} is corrected although it is {req}")
+        for v in bad:
+            if not model(v, max_len):
+                out.append(f"CONTROL {names[i]}: {v!r} never reaches the compare")
+            elif not exact_verdict(cond, v, req, eps):
+                out.append(f"{names[i]}: {v!r} passes as {req}")
+    return out
+
+
+CLIENT_LINE = 126  # bytes a client shows of one message, less the newline client_print adds
+
+
+def define(code: str, name: str) -> int:
+    m = re.search(r"^#define\s+" + name + r"\s+(\d+)", code, re.M)
+    return int(m.group(1)) if m else 0
+
+
+def display_problems(code: str) -> list[str]:
+    """Chat, the blocked notice and the embed show the answer's text, whole and in room."""
+    out = []
+    enforce = body_of(code, "fn_enforce_cvar")
+    raw_len, chat_len = define(code, "RAW_ANSWER_LEN") - 1, define(code, "CHAT_ANSWER_LEN") - 1
+    title = re.search(r'#define\s+PLUGIN_NAME\s+"([^"]*)"', code).group(1)
+    names, cal, alt = (table(code, t) for t in ("gs_cvars", "gs_calvalues", "gs_altvalues"))
+    start = define(code, "MIN_MAX_CVAR_START")
+    # Longest cvar name together with the longest value it can be corrected to.
+    pair = max(len(n) + max(len(cal[i]) + (n == "m_pitch"), len(alt[i - start]) if i >= start else 0)
+               for i, n in enumerate(names))
+
+    public = re.search(r'fn_printable_answer\(raw, shown, charsmax\(shown\)\)\s*client_print\(0, print_chat, '
+                       r'"([^"]*)", PLUGIN_NAME, gs_logname, s_CVARNAME, shown, required\)', enforce)
+    blocked = re.search(r'"([^"]*violation of[^"]*)", s_CVARNAME, current, required\)', enforce)
+    if not public:
+        out.append("the public line does not show the answer's text")
+    elif len(public.group(1).replace("%s", "")) + len(title) + 31 + pair + chat_len > CLIENT_LINE:
+        out.append("the public line can run past what a client shows")
+    if not blocked:
+        out.append("the blocked notice does not show the answer's text")
+    elif len(blocked.group(1).replace("%s", "")) + pair + raw_len > CLIENT_LINE:
+        out.append("the blocked notice can run past what a client shows")
+    if not re.search(r'Your value: +%s", current\)', enforce):
+        out.append("the console notice does not show the answer's text")
+    if not re.search(r"if \(raw\[0\] != EOS\)\s*copy\(current, charsmax\(current\), raw\)", enforce):
+        out.append("the blocked notice's value is not taken from the answer's text")
+
+    m = re.search(r"^flush_discord_violations\(id\) \{(.*?)^\}", code, re.M | re.S)
+    embed = m.group(1) if m else ""
+    row = re.search(r'"([^"]*)",\s*g_discordCvarNames\[id\]\[i\], times, shown, g_discordCvarCorrected', embed)
+    if not row or not re.search(r'"`%s`", g_discordCvarRaw\[id\]\[i\]\)', embed):
+        out.append("the embed does not show the answer's text")
+        return out
+    more = re.search(r"if \(i < g_discordViolationCount\[id\]\)\s*formatex\([^;]*?"
+                     r'"(and %d more)", g_discordViolationCount\[id\] - i\)', embed)
+    if not more:
+        out.append("a cut embed list does not say how many are missing")
+    widest = len(row.group(1).replace("%s", "").replace("^n", "\n").encode()) + pair + 11 + raw_len + 2
+    if "charsmax(description) - EMBED_ROW_ROOM" not in embed \
+            or define(code, "EMBED_ROW_ROOM") < widest + len("and 32 more"):
+        out.append("the embed list can end without room for a row and the count")
+    return out
+
+
+def raw_answer_problems(code: str) -> list[str]:
+    out = []
+    for fn, arg in (("client_cvar_changed", "value"), ("fn_querycvar", "s_VALUE")):
+        if not re.search(r"fn_reject_client_value\([^)]*,\s*" + arg + r"\s*\)", body_of(code, fn)):
+            out.append(f"{fn}() does not hand the refused answer on")
+    rej = body_of(code, "fn_reject_client_value")
+    if not re.search(r"fn_printable_answer\(s_VALUE, raw,", rej) or not re.search(r"defer_enforcement\(.*, raw\)", rej):
+        out.append("fn_reject_client_value does not defer the printable answer")
+    if not re.search(r"log_amx\([^;]*?raw=\^\"%s\^\"\",[^;]*?,\s*raw\)", body_of(code, "fn_enforce_cvar")):
+        out.append("fn_enforce_cvar does not log the refused answer")
+    if not re.search(r"defer_enforcement\([^)]*, raw\)", body_of(code, "fn_checkvalues")):
+        out.append("fn_checkvalues does not hand the answer on as text")
+    if not re.search(r"!fn_client_value\(raw, readable\)[^{]*\{\s*log_amx\([^;]*CVAR_ANSWER_REJECTED",
+                     body_of(code, "fn_enforce_cvar")):
+        out.append("CVAR_ANSWER_REJECTED is not limited to refused answers")
+    out += display_problems(code)
+    printable = body_of(code, "fn_printable_answer")
+    for need in ("< ' '", "> '~'", "== 34", "== 37", "== 92", "== 96"):
+        if need not in printable:
+            out.append(f"fn_printable_answer no longer replaces characters {need}")
+    m = re.search(r"^#define\s+RAW_ANSWER_LEN\s+(\d+)", code, re.M)
+    if not m or int(m.group(1)) - 1 <= (max_len_of(code) or 0):
+        out.append("RAW_ANSWER_LEN does not leave room to show that an answer was too long")
+    return out
 
 
 def max_len_of(src: str) -> int | None:
@@ -140,10 +301,47 @@ def problems(src: str) -> list[str]:
     ip = re.search(r'inverse_p\[\]\s*=\s*"([^"]*)"', code)
     if ip and not model(ip.group(1), max_len):
         out.append("inverse_p would be rejected")
-    return out
+    return out + exact_problems(code, max_len) + raw_answer_problems(code)
 
 
 MUTATIONS = [
+    ("exact rule with a tolerance",
+     lambda s: s.replace("if (!(valueFromPlayer == calFloatValue || equal(s_VALUE, s_CALVALUE)))",
+                         "if (!(floatabs(valueFromPlayer - calFloatValue) <= 0.00005 || equal(s_VALUE, s_CALVALUE)))", 1)),
+    ("exact rule on the string alone",
+     lambda s: s.replace("if (!(valueFromPlayer == calFloatValue || equal(s_VALUE, s_CALVALUE)))",
+                         "if (!(equal(s_VALUE, s_CALVALUE)))", 1)),
+    ("m_pitch accepted at one sign only",
+     lambda s: s.replace("valueFromPlayer == -calFloatValue ||", "", 1)),
+    ("refused answer dropped before the log",
+     lambda s: s.replace("cvar_index >= MIN_MAX_CVAR_START, raw)", "cvar_index >= MIN_MAX_CVAR_START)", 1)),
+    ("refused answer logged with its quotes",
+     lambda s: s.replace("s[i] == 34 || ", "", 1)),
+    ("percent sign reaches chat",
+     lambda s: s.replace("s[i] == 37 || ", "", 1)),
+    ("exact correction without its text",
+     lambda s: s.replace("defer_enforcement(id, cvar_index, valueFromPlayer, false, raw)",
+                         "defer_enforcement(id, cvar_index, valueFromPlayer, false)", 1)),
+    ("readable answer logged as refused",
+     lambda s: s.replace(" && !fn_client_value(raw, readable)", "", 1)),
+    ("public line back to a rounded number",
+     lambda s: s.replace("(%s) - corrected to %s\", PLUGIN_NAME, gs_logname, s_CVARNAME, shown,",
+                         "(%.3f) - corrected to %s\", PLUGIN_NAME, gs_logname, s_CVARNAME, valueFromPlayer,", 1)),
+    ("public line too long for a client",
+     lambda s: s.replace("#define CHAT_ANSWER_LEN 24", "#define CHAT_ANSWER_LEN 40", 1)),
+    ("blocked notice back to a number",
+     lambda s: s.replace("(current: %s, required: %s)\", s_CVARNAME, current,",
+                         "(current: %.6f, required: %s)\", s_CVARNAME, valueFromPlayer,", 1)),
+    ("console notice back to a number",
+     lambda s: s.replace("Your value:    %s\", current)", "Your value:    %.6f\", valueFromPlayer)", 1)),
+    ("blocked notice ignores the text",
+     lambda s: s.replace("copy(current, charsmax(current), raw)", "copy(current, charsmax(current), required)", 1)),
+    ("embed drops the text",
+     lambda s: s.replace("\"`%s`\", g_discordCvarRaw[id][i])", "\"%.3f\", g_discordCvarValues[id][i])", 1)),
+    ("cut embed list says nothing",
+     lambda s: s.replace("\"and %d more\"", "\"\"", 1)),
+    ("no room kept for the count",
+     lambda s: s.replace("#define EMBED_ROW_ROOM 128", "#define EMBED_ROW_ROOM 90", 1)),
     ("query path back to raw floatstr",
      lambda s: s.replace("new Float:valueFromPlayer\n\tif (!fn_client_value(s_VALUE, valueFromPlayer)) {",
                          "new Float:valueFromPlayer = floatstr(s_VALUE)\n\tif (false) {", 1)),

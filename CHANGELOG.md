@@ -13,6 +13,33 @@ All notable changes to KTP Cvar Checker will be documented in this file.
   distributor would have stripped keys fleet-wide. `FCOS_LANG_LOG_ENTRY` prints the KTP value with
   `%s`, matching the bound string 7.38 passes. Live md5 `9bde50a64dba40c92eaf58134cca6616`.
 
+## 7.52
+
+**Exact rules compare exactly.** An exact rule (`gl_picmip 0`, `m_side 0.8`) now accepts the required
+value and nothing else; `m_pitch` still accepts either sign. A correction is the table's own string and
+parses to the same float, and so does every other way a client writes the value back: the engine's
+`0.022000` for `0.022`, trailing zeros, a missing leading zero. `tools/check_client_value.py` runs the
+plugin's own condition over all of those for each exact rule.
+
+**An answer that is not a plain decimal is logged as the client sent it.** The correction line can only
+show it as `0.000000`, so the log also carries `event=CVAR_ANSWER_REJECTED ... cvar=<name>
+raw="<answer>"` with each correction and once when the cvar goes blocked. The correction line itself is
+unchanged.
+
+**Chat, the blocked notice and the embed show the client's own text** for such an answer and for every
+exact rule, where a rounded number could read the same as the required one. Range rules still show the
+number. Control and non-ASCII characters, double quotes, percent signs, backslashes and backticks are
+replaced with `?`, an empty answer reads `(empty)`, and one over 39 characters (23 in the public line, to
+fit what a client shows) is cut with `...`.
+
+**A long embed list says what it left out.** When the rows do not all fit, the last line is `and N more`.
+
+**The startup line names the author again.** The call passed four values to a dictionary line that takes
+three, so the author slot printed garbage. The dictionary file is unchanged: it must stay the fleet's copy
+byte for byte. `tools/check_lang_calls.py` compares each `%L` call with its line.
+
+The unused editor footer is gone, and the second defer bitmask now says why it is there.
+
 ## 7.51
 
 **The engine's net-slice label follows the half, not the last flush.** The engine files a
