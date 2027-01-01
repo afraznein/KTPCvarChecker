@@ -11,10 +11,16 @@
 name: Source Invariants
 
 on:
+  # A branch here fires push and pull_request for the same commit, so push is
+  # main only: pull_request reports on the PR.
   push:
-    branches: ['**']
+    branches: [main]
   pull_request: {}
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   interp-pairing:
