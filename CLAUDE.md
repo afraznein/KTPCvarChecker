@@ -38,7 +38,7 @@ This will:
 ## Project Structure
 - `ktp_cvar.sma` - Main plugin source
 - `compile.sh` - WSL compile script
-- `include/ktp_matchhandler.inc` - vendored KTPMatchHandler forward declarations (CI builds with it; `compile.sh` prefers a sibling KTPMatchHandler checkout and fails when the two differ unless `KTP_ALLOW_MH_INC_DRIFT=1`; CI fails when it differs from KTPMatchHandler `main`). Refresh it whenever KTPMatchHandler's copy changes
+- `include/ktp_matchhandler.inc` - vendored KTPMatchHandler forward declarations (CI builds with it; `compile.sh` prefers a sibling KTPMatchHandler checkout and fails when the two differ unless `KTP_ALLOW_MH_INC_DRIFT=1`; CI fails when its declarations differ from KTPMatchHandler `main`'s, and only notes a comment-only difference). Refresh it whenever KTPMatchHandler's declarations change, and before a fleet build
 - `compiled/` - Compiled .amxx output
 - `data/lang/ktp_cvar.txt` - Lang dictionary (see § Lang file)
 - `tools/` - CI source checks (cvar tables, published list, interp pairing, enforce round trip, client values, `%L` calls, blocked bridge, match forwards), and `test_embed_names.py`, which runs the embed functions through `_pawn_sim.py`
