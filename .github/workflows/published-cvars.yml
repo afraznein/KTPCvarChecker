@@ -9,8 +9,9 @@
 name: Published CVARs
 
 on:
+  # main only: pull_request below reports on a PR, with the same paths.
   push:
-    branches: ['**']
+    branches: [main]
     paths: &checked
       - 'ktp_cvar.sma'
       - 'tools/check_published_cvars.py'
@@ -25,6 +26,10 @@ on:
     # failure is a stale doc rather than a broken server.
     - cron: '0 8 * * 1'
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   compare:
