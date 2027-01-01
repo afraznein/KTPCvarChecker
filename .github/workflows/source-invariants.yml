@@ -63,19 +63,23 @@ jobs:
       - name: player names are escaped in every embed
         run: python3 -m pytest tools/test_embed_names.py -q
 
-  # The vendored include is what CI compiles against; it must be KTPMatchHandler
-  # main's copy, or CI checks signatures the fleet build does not use.
+  # The vendored include is what CI compiles against, so its declarations must be
+  # KTPMatchHandler main's. Comments are left out of the gate: a reworded comment
+  # upstream is not a reason to turn every open branch here red.
   matchhandler-include:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: vendored ktp_matchhandler.inc equals KTPMatchHandler main
+      - name: header check self-test
+        run: python3 tools/test_check_matchhandler_header.py -v
+      - name: vendored ktp_matchhandler.inc declares what KTPMatchHandler main declares
         run: |
           set -euo pipefail
           curl -fsSL --retry 3 -o /tmp/upstream.inc \
             https://raw.githubusercontent.com/afraznein/KTPMatchHandler/main/ktp_matchhandler.inc
           grep -q '^forward ktp_match_start' /tmp/upstream.inc
+          python3 tools/check_matchhandler_header.py include/ktp_matchhandler.inc /tmp/upstream.inc
           if ! diff -u <(sed 's/\r$//' include/ktp_matchhandler.inc) <(sed 's/\r$//' /tmp/upstream.inc); then
-            echo "::error::include/ktp_matchhandler.inc differs from KTPMatchHandler main; refresh the vendored copy."
-            exit 1
+            echo "::notice title=Vendored include comments are behind::include/ktp_matchhandler.inc matches KTPMatchHandler main in code but not in comments; refresh it with the next change to this file."
           fi

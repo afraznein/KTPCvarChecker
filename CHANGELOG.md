@@ -4,6 +4,10 @@ All notable changes to KTP Cvar Checker will be documented in this file.
 
 ## Unreleased
 
+- **The Source Invariants include check now compares declarations, not comments.** It failed every open
+  branch whenever KTPMatchHandler reworded a comment in `ktp_matchhandler.inc`. A changed or added forward
+  still fails; a comment-only difference is a notice on the run. `tools/check_matchhandler_header.py` is the
+  comparer KTPHLTVRecorder, KTPPracticeMode and KTPScoreTracker already use, with its self-test.
 - **`compile.sh` builds in a private temp dir** (`mktemp -d`, removed on exit) instead of the fixed
   `/tmp/ktpbuild`, so two builds at once no longer take each other's files.
   `tools/test_compile_tempdir.py` runs two together in Source Invariants.
